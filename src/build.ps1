@@ -20,6 +20,6 @@ $out = Join-Path $root 'PdfViewer.exe'
     /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:Microsoft.CSharp.dll /r:System.Net.Http.dll `
     /r:"$wpf\PresentationCore.dll" /r:"$wpf\WindowsBase.dll" /r:System.Xaml.dll `
     /r:"$root\Microsoft.Web.WebView2.Core.dll" /r:"$root\Microsoft.Web.WebView2.WinForms.dll" `
-    "$src\Program.cs" "$src\ImagePdf.cs" "$src\ShellConvert.cs" "$src\AssemblyInfo.cs"
+    "$src\Program.cs" "$src\ImagePdf.cs" "$src\ShellConvert.cs" "$src\FontSubset.cs" "$src\AssemblyInfo.cs"
 if ($LASTEXITCODE -ne 0) { throw "컴파일 실패 (exit $LASTEXITCODE)" }
 "빌드 완료: $out"

@@ -153,7 +153,7 @@ namespace PdfViewerApp
     class MainForm : Form
     {
         public const string AppName = "PDF 뷰어";
-        public const string AppVersion = "1.3.1";
+        public const string AppVersion = "1.4.0";
         public static readonly string BaseDir = AppDomain.CurrentDomain.BaseDirectory;
         // 설정·최근 문서·백업·브라우저 프로필이 놓이는 폴더. 자체 시험 때는 결과 폴더 안으로 바꾼다 (Program.Main)
         public static string DataDir = Path.Combine(
@@ -333,6 +333,10 @@ namespace PdfViewerApp
         {
             var m = NewMenu();
             m.ShowCheckMargin = true;   // 체크 표시가 보이려면 필요하다 (그림 여백을 꺼 두었으므로)
+            m.Items.Add(MenuItemOf("글자 고치기", null, delegate { var d = ActiveDoc; if (d != null) d.PostCommand("edittool|text"); }));
+            m.Items.Add(MenuItemOf("가리고 쓰기", null, delegate { var d = ActiveDoc; if (d != null) d.PostCommand("edittool|cover"); }));
+            m.Items.Add(MenuItemOf("고친 것 되돌리기", null, delegate { var d = ActiveDoc; if (d != null) d.PostCommand("editundo"); }));
+            m.Items.Add(new ToolStripSeparator());
             m.Items.Add(MenuItemOf("페이지 회전 저장...", null, delegate { ToolRotate(); }));
             m.Items.Add(MenuItemOf("서명·주석 박아 넣기...", null, delegate { ToolFlatten(); }));
             var autoFlatten = new ToolStripMenuItem("저장할 때 서명·그림을 자동으로 박아 넣기");
@@ -1323,6 +1327,14 @@ namespace PdfViewerApp
         {
             bool ok = true;
             string dir = SelftestDir;
+            // 결과폴더에 only-edit.txt 가 있으면 글자 고치기 시험(extra-edit)만 한다 (고치기 기능을 손볼 때 빨리 돌려 보려고)
+            if (File.Exists(Path.Combine(dir, "only-edit.txt")))
+            {
+                bool only = await SelftestEditExtra();
+                if (File.Exists(Path.Combine(dir, "only-edit-ui.txt")) && !await SelftestEditTool(doc.DocPath, dir)) only = false;
+                SelftestLog("TOOLS " + (only ? "OK" : "FAIL") + " (edit only)");
+                return only;
+            }
             try
             {
                 // 회전 저장 → 다시 불러옴 → 1쪽 rotate 확인
@@ -1610,6 +1622,398 @@ namespace PdfViewerApp
                    ColorNear(ProbeField(probe, "sigA"), 255, 0, 0, 8) && ColorNear(ProbeField(probe, "imgA"), 0, 0, 255, 16);
         }
 
+        // 글자 고치기·가리고 쓰기를 화면에서 실제 입력으로: 도구 줄 단추 → 줄 위에 마우스 → 누르기 → 입력 → Enter → Ctrl+Z / Ctrl+Y →
+        // 가리고 쓰기(끌어서 네모) → 입력 → Enter → Esc → 저장 → 다시 열어 확인
+        const string EditLibJs = @"
+    function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+    async function until(fn, ms) { var t = Date.now(); while (Date.now() - t < ms) { if (fn()) return true; await wait(50); } return false; }
+    var app = window.PDFViewerApplication;
+    function st() {
+      var o = window.__pkEdit.state(), s = [], v = app.pdfViewer, box = document.getElementById('viewerContainer');
+      for (var k in o) s.push(k + '=' + o[k]);
+      return s.join(';') + ';dirty=' + !!window.__hostDirty + ';view=' + [v.currentScaleValue, v.currentScale.toFixed(4), Math.round(box.scrollTop), Math.round(box.scrollLeft), v.currentPageNumber].join('/');
+    }
+    async function pageText(n) { var pg = await app.pdfDocument.getPage(n); var tc = await pg.getTextContent(); return tc.items.map(function (i) { return i.str; }).join(''); }
+    function client(pv, x, y) { var v = pv.viewport.convertToViewportPoint(x, y), r = pv.div.getBoundingClientRect(); return [Math.round(r.left + pv.div.clientLeft + v[0]), Math.round(r.top + pv.div.clientTop + v[1])]; }
+    function center(id) { var r = document.getElementById(id).getBoundingClientRect(); return Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2); }
+";
+
+        static string EditJs(string body)
+        {
+            return "(async function () {\n  function post(s) { chrome.webview.postMessage('testresult|' + s); }\n  try {\n" + EditLibJs + body + "\n  } catch (e) { post('error:' + (e && e.stack ? e.stack : e)); }\n})();";
+        }
+
+        // 쪽을 보이게 하고 좌표들을 돌려준다: 단추 둘의 가운데, needle 이 든 줄의 가운데 점(p), needle2 가 든 줄을 덮는 네모의 두 귀(r0, r1)
+        static string EditSpotsJs(int page, string needle, string needle2)
+        {
+            return EditJs(@"
+    app.page = " + page + @";
+    await wait(700);
+    var pv = app.pdfViewer.getPageView(" + (page - 1) + @"), info = await window.__pkEdit.lines(" + page + @");
+    function find(s) { for (var i = 0; i < info.lines.length; i++) if (info.lines[i].text.indexOf(s) >= 0) return info.lines[i]; throw new Error('no line with ' + s + ' in [' + info.lines.map(function (l) { return l.text; }).join('|') + ']'); }
+    var a = find('" + needle + @"'), b = find('" + needle2 + @"');
+    var p = client(pv, (a.p0[0] + a.p1[0]) / 2 + a.n[0] * a.size * 0.3, (a.p0[1] + a.p1[1]) / 2 + a.n[1] * a.size * 0.3);
+    var r0 = client(pv, b.p0[0] - 3 + b.n[0] * b.size * (b.asc + 0.1), b.p0[1] + b.n[1] * b.size * (b.asc + 0.1));
+    var r1 = client(pv, b.p1[0] + 3 + b.n[0] * b.size * (b.desc - 0.1), b.p1[1] + b.n[1] * b.size * (b.desc - 0.1));
+    post('ok=' + info.ok + ';bt=' + center('pkEditTextButton') + ';bc=' + center('pkEditCoverButton') + ';p=' + p.join(',') + ';r0=' + r0.join(',') + ';r1=' + r1.join(',') + ';a=' + a.text + ';b=' + b.text);");
+        }
+
+        static string EditStateJs() { return EditJs("    post(st());"); }
+
+        // 고치기가 끝나기를 기다렸다가 상태와 쪽의 글자를 돌려준다
+        static string EditSettledJs(int page)
+        {
+            return EditJs(@"
+    await until(function () { var o = window.__pkEdit.state(); return !o.busy && !o.box; }, 15000);
+    await wait(400);
+    post(st() + ';text=' + (await pageText(" + page + @")));");
+        }
+
+        static string EditSelectAllJs() { return EditJs("    var el = document.activeElement; if (!el || el.tagName !== 'INPUT') throw new Error('the input box has no focus'); el.select(); post('selected=' + el.value);"); }
+
+        static async Task CdpKey(DocTab tab, string key, string code, int vk, int modifiers)
+        {
+            string tail = "\"key\":\"" + key + "\",\"code\":\"" + code + "\",\"windowsVirtualKeyCode\":" + vk + ",\"nativeVirtualKeyCode\":" + vk + ",\"modifiers\":" + modifiers + "}";
+            await tab.Core.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", "{\"type\":\"rawKeyDown\"," + tail);
+            await tab.Core.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", "{\"type\":\"keyUp\"," + tail);
+            await Task.Delay(80);
+        }
+
+        static async Task CdpType(DocTab tab, string text)
+        {
+            var sb = new StringBuilder("{\"text\":\"");
+            foreach (char c in text) sb.Append("\\u").Append(((int)c).ToString("x4"));
+            sb.Append("\"}");
+            await tab.Core.CallDevToolsProtocolMethodAsync("Input.insertText", sb.ToString());
+            await Task.Delay(120);
+        }
+
+        // 띄어쓰기는 견주지 않는다 (글자 사이를 띄우기만 하고 빈칸 글자는 없는 문서가 있다)
+        static bool HasText(string hay, string needle) { return (hay ?? "").Replace(" ", "").Contains((needle ?? "").Replace(" ", "")); }
+
+        static bool TwoInts(string s, out int x, out int y)
+        {
+            x = y = 0;
+            string[] parts = (s ?? "").Split(',');
+            return parts.Length == 2 && int.TryParse(parts[0], out x) && int.TryParse(parts[1], out y);
+        }
+
+        async Task<bool> SelftestEditTool(string source, string dir)
+        {
+            DocTab tab = null;
+            try
+            {
+                Flatten.TestOverride = true;
+                tab = await FlattenTestTab(source, Path.Combine(dir, "edit.pdf"));
+                const string before = "Third and last page.", typed = "Third and final page 2026.", covered = "여러 쪽 문서", wrote = "가린 뒤 새로 쓴 글 2026";
+                string spots = await tab.EvalTestAsync(EditSpotsJs(3, "Third and last", covered));
+                int btx, bty, bcx, bcy, px, py, r0x, r0y, r1x, r1y;
+                if (!TwoInts(ProbeField(spots, "bt"), out btx, out bty) || !TwoInts(ProbeField(spots, "bc"), out bcx, out bcy) || !TwoInts(ProbeField(spots, "p"), out px, out py) ||
+                    !TwoInts(ProbeField(spots, "r0"), out r0x, out r0y) || !TwoInts(ProbeField(spots, "r1"), out r1x, out r1y))
+                {
+                    SelftestLog("TOOL edit FAILED " + spots);
+                    return false;
+                }
+                // (1) 도구 줄의 "글자 고치기" 단추 → 줄 위에 마우스를 올리면 테두리 → 누르면 입력 상자에 그 줄의 글자
+                await CdpClick(tab, btx, bty);
+                await Task.Delay(300);
+                await CdpMouse(tab, "mouseMoved", px - 30, py, false);
+                await CdpMouse(tab, "mouseMoved", px, py, false);
+                await Task.Delay(500);
+                string s1 = await tab.EvalTestAsync(EditStateJs());
+                await CdpMouse(tab, "mousePressed", px, py, true);
+                await CdpMouse(tab, "mouseReleased", px, py, true);
+                await Task.Delay(600);
+                string s2 = await tab.EvalTestAsync(EditStateJs());
+                await tab.CaptureShotPublic("14_edit_text_box.png");
+                // (2) 글자를 바꿔 치고 Enter → 문서에 반영, 되돌리기 목록 1, 수정됨
+                await tab.EvalTestAsync(EditSelectAllJs());
+                await CdpType(tab, typed);
+                string s3 = await tab.EvalTestAsync(EditStateJs());
+                await CdpKey(tab, "Enter", "Enter", 13, 0);
+                string s4 = await tab.EvalTestAsync(EditSettledJs(3));
+                await tab.CaptureShotPublic("15_edit_text_done.png");
+                // (3) Ctrl+Z 로 되돌리고 Ctrl+Y 로 다시
+                await CdpKey(tab, "z", "KeyZ", 90, 2);
+                string s5 = await tab.EvalTestAsync(EditSettledJs(3));
+                await CdpKey(tab, "y", "KeyY", 89, 2);
+                string s6 = await tab.EvalTestAsync(EditSettledJs(3));
+                bool textOk = ProbeField(spots, "ok") == "true" && ProbeField(s1, "mode") == "text" && ProbeField(s1, "hover") == "true" &&
+                              ProbeField(s2, "box") == "text" && ProbeField(s2, "value") == before && ProbeField(s3, "value") == typed &&
+                              ProbeField(s4, "undo") == "1" && ProbeField(s4, "dirty") == "true" && HasText(ProbeField(s4, "text"), typed) && !HasText(ProbeField(s4, "text"), before) &&
+                              ProbeField(s5, "undo") == "0" && ProbeField(s5, "redo") == "1" && HasText(ProbeField(s5, "text"), before) && !HasText(ProbeField(s5, "text"), "final") &&
+                              ProbeField(s6, "undo") == "1" && HasText(ProbeField(s6, "text"), typed) &&
+                              // 고친 뒤에도 보던 자리·배율이 그대로다 (문서를 다시 열기 때문에 따로 맞춰 준다)
+                              ProbeField(s2, "view").Length > 0 && ProbeField(s4, "view") == ProbeField(s2, "view") && ProbeField(s6, "view") == ProbeField(s2, "view");
+                SelftestLog("TOOL edit text → " + spots + " → hover " + s1 + " → box " + s2 + " → typed " + s3 + " → entered " + s4 + " → undo " + s5 + " → redo " + s6 + (textOk ? "" : "  FAILED"));
+                // (4) "가리고 쓰기" 단추 → 줄을 끌어서 네모로 가림 → 입력 상자 → 글자를 치고 Enter
+                string spots2 = await tab.EvalTestAsync(EditSpotsJs(3, "Third and final", covered));
+                if (!TwoInts(ProbeField(spots2, "bc"), out bcx, out bcy) || !TwoInts(ProbeField(spots2, "r0"), out r0x, out r0y) || !TwoInts(ProbeField(spots2, "r1"), out r1x, out r1y))
+                {
+                    SelftestLog("TOOL edit FAILED " + spots2);
+                    return false;
+                }
+                await CdpClick(tab, bcx, bcy);
+                await Task.Delay(300);
+                string c0 = await tab.EvalTestAsync(EditStateJs());
+                await CdpMouse(tab, "mouseMoved", r0x, r0y, false);
+                await CdpMouse(tab, "mousePressed", r0x, r0y, true);
+                await CdpMouse(tab, "mouseMoved", (r0x + r1x) / 2, (r0y + r1y) / 2, true);
+                await CdpMouse(tab, "mouseMoved", r1x, r1y, true);
+                string c1 = await tab.EvalTestAsync(EditStateJs());
+                await CdpMouse(tab, "mouseReleased", r1x, r1y, true);
+                await Task.Delay(700);
+                string c2 = await tab.EvalTestAsync(EditStateJs());
+                await CdpType(tab, wrote);
+                await tab.CaptureShotPublic("16_edit_cover_box.png");
+                string c3 = await tab.EvalTestAsync(EditStateJs());
+                await CdpKey(tab, "Enter", "Enter", 13, 0);
+                string c4 = await tab.EvalTestAsync(EditSettledJs(3));
+                await tab.CaptureShotPublic("17_edit_cover_done.png");
+                // (5) Esc 로 끝내고, 저장한 뒤 다시 열어도 그대로인지
+                await CdpKey(tab, "Escape", "Escape", 27, 0);
+                string c5 = await tab.EvalTestAsync(EditStateJs());
+                await FlattenSaveAndReload(tab);
+                string c6 = await tab.EvalTestAsync(EditSettledJs(3));
+                bool coverOk = ProbeField(c0, "mode") == "cover" && ProbeField(c1, "drag") == "true" && ProbeField(c2, "box") == "cover" && ProbeField(c3, "value") == wrote &&
+                               ProbeField(c4, "undo") == "2" && HasText(ProbeField(c4, "text"), wrote) && !HasText(ProbeField(c4, "text"), covered) && HasText(ProbeField(c4, "text"), typed) &&
+                               ProbeField(c4, "view") == ProbeField(c0, "view") &&
+                               ProbeField(c5, "mode") == "" && ProbeField(c6, "dirty") == "false" && HasText(ProbeField(c6, "text"), wrote) && HasText(ProbeField(c6, "text"), typed) &&
+                               !HasText(ProbeField(c6, "text"), covered);
+                SelftestLog("TOOL edit cover → mode " + c0 + " → dragging " + c1 + " → box " + c2 + " → typed " + c3 + " → entered " + c4 + " → Esc " + c5 + " → saved and reopened " + c6 + (coverOk ? "" : "  FAILED"));
+                // (6) 서명·그림을 넣어 둔 채(아직 저장 안 함) 글자를 고치면: 넣어 둔 것은 주석으로 문서에 들어가 그대로 보이고, 저장할 때 쪽에 박힌다
+                RemoveTab(tab);
+                tab = await FlattenTestTab(source, Path.Combine(dir, "edit_pending.pdf"));
+                string seeded = await tab.EvalTestAsync(FlattenSeedJs);
+                string pend = await tab.EvalTestAsync(EditJs(@"
+    var info = await window.__pkEdit.lines(3), line = null;
+    for (var i = 0; i < info.lines.length; i++) if (info.lines[i].text.indexOf('Third and last') >= 0) line = info.lines[i];
+    var ok = await window.__pkEdit.apply([{ type: 'text', page: 2, line: line.id, oldText: line.text, text: 'Third page, edited with stamps pending.' }]);
+    post('ok=' + ok + ';' + st());"), 60000);
+                string pend1 = await tab.EvalTestAsync(FlattenProbeJs);
+                await FlattenSaveAndReload(tab);
+                string pend2 = await tab.EvalTestAsync(FlattenProbeJs);
+                string pend3 = await tab.EvalTestAsync(EditSettledJs(3));
+                bool pendOk = ProbeField(pend, "ok") == "true" && ProbeField(pend1, "annots") == "Stamp+Stamp" && FlattenBaked(pend2) &&
+                              HasText(ProbeField(pend3, "text"), "edited with stamps pending");
+                SelftestLog("TOOL edit with unsaved stamps → " + seeded + " → " + pend + " → in memory " + pend1 + " → saved " + pend2 + (pendOk ? "" : "  FAILED"));
+                // (7) 경계 상황들
+                RemoveTab(tab);
+                tab = await FlattenTestTab(source, Path.Combine(dir, "edit_guard.pdf"));
+                string g0 = await tab.EvalTestAsync(EditSpotsJs(3, "Third and last", covered));
+                if (!TwoInts(ProbeField(g0, "bt"), out btx, out bty) || !TwoInts(ProbeField(g0, "bc"), out bcx, out bcy) || !TwoInts(ProbeField(g0, "p"), out px, out py) ||
+                    !TwoInts(ProbeField(g0, "r0"), out r0x, out r0y) || !TwoInts(ProbeField(g0, "r1"), out r1x, out r1y))
+                {
+                    SelftestLog("TOOL edit FAILED " + g0);
+                    return false;
+                }
+                // (7-1) 글자를 쓰지 않은 네모: 다른 곳을 누르면 가리지 않고 닫힌다
+                await CdpClick(tab, bcx, bcy);
+                await Task.Delay(300);
+                await CdpMouse(tab, "mouseMoved", r0x, r0y, false);
+                await CdpMouse(tab, "mousePressed", r0x, r0y, true);
+                await CdpMouse(tab, "mouseMoved", r1x, r1y, true);
+                await CdpMouse(tab, "mouseReleased", r1x, r1y, true);
+                await Task.Delay(700);
+                string g1 = await tab.EvalTestAsync(EditStateJs());
+                await CdpClick(tab, px, py);
+                await Task.Delay(500);
+                string g2 = await tab.EvalTestAsync(EditStateJs());
+                bool emptyOk = ProbeField(g1, "box") == "cover" && ProbeField(g2, "box") == "" && ProbeField(g2, "undo") == "0" && ProbeField(g2, "edited") == "false" &&
+                               ProbeField(g2, "dirty") == "false" && ProbeField(g2, "busy") == "false";
+                // (7-2) 입력 상자를 연 채로 저장하면: 쳐 둔 글자를 먼저 적용하고 그 문서를 저장한다
+                const string boxSaved = "Third page saved with the box open.";
+                await CdpClick(tab, btx, bty);
+                await Task.Delay(300);
+                await CdpMouse(tab, "mouseMoved", px, py, false);
+                await CdpMouse(tab, "mousePressed", px, py, true);
+                await CdpMouse(tab, "mouseReleased", px, py, true);
+                await Task.Delay(600);
+                await tab.EvalTestAsync(EditSelectAllJs());
+                await CdpType(tab, boxSaved);
+                string g3 = await tab.EvalTestAsync(EditStateJs());
+                await FlattenSaveAndReload(tab);
+                string g4 = await tab.EvalTestAsync(EditSettledJs(3));
+                bool boxOk = ProbeField(g3, "box") == "text" && ProbeField(g3, "value") == boxSaved && ProbeField(g4, "dirty") == "false" &&
+                             HasText(ProbeField(g4, "text"), boxSaved) && !HasText(ProbeField(g4, "text"), "Third and last");
+                // (7-3) 쪽을 지우거나 옮긴 것이 저장되지 않은 동안, 그리고 저장이 도는 동안에는 고치지 않는다 (그 상태를 흉내 낸다)
+                string g5 = await tab.EvalTestAsync(EditJs(@"
+    var info = await window.__pkEdit.lines(3), line = null;
+    for (var i = 0; i < info.lines.length; i++) if (info.lines[i].text.indexOf('saved with the box') >= 0) line = info.lines[i];
+    var edit = function (t) { return [{ type: 'text', page: 2, line: line.id, oldText: line.text, text: t }]; };
+    var tv = app.pdfThumbnailViewer;
+    tv.hasStructuralChanges = function () { return true; };
+    tv.getStructuralChanges = function () { return { pageInfos: [1] }; };
+    var m1 = window.__pkEdit.mode('text');
+    var a1 = await window.__pkEdit.apply(edit('must not be applied 1'));
+    delete tv.hasStructuralChanges; delete tv.getStructuralChanges;
+    app._saveInProgress = true;
+    var a2 = await window.__pkEdit.apply(edit('must not be applied 2'));
+    app._saveInProgress = false;
+    var m2 = window.__pkEdit.mode('text');
+    window.__pkEdit.mode('');
+    post('moved=' + (m1 || '') + '/' + a1 + ';saving=' + a2 + ';after=' + (m2 || '') + ';' + st() + ';text=' + (await pageText(3)));"), 60000);
+                bool guardOk = ProbeField(g5, "moved") == "/false" && ProbeField(g5, "saving") == "false" && ProbeField(g5, "after") == "text" &&
+                               ProbeField(g5, "edited") == "false" && !HasText(ProbeField(g5, "text"), "must not be applied");
+                // (7-4) 고치기가 실패해도, 저장하지 않은 서명·그림이 있다는 표시(수정됨)는 남는다
+                string g6 = await tab.EvalTestAsync(FlattenSeedJs);
+                string g7 = await tab.EvalTestAsync(EditJs(@"
+    var d0 = !!window.__hostDirty;
+    var ok = await window.__pkEdit.apply([{ type: 'restore', page: 2, contents: [[987654, 0]] }]);
+    post('before=' + d0 + ';ok=' + ok + ';' + st());"), 60000);
+                bool dirtyOk = ProbeField(g7, "before") == "true" && ProbeField(g7, "ok") == "false" && ProbeField(g7, "dirty") == "true" && ProbeField(g7, "busy") == "false";
+                // (7-5) 고치는 도중에 저장이 시작되면: 고치기가 끝난 뒤의 문서가 저장된다
+                // (시험이 심은 그림은 저장소에 그대로 든 것이라 한 번 저장 처리를 거치면 못 쓰게 된다 → 다시 심는다. 뷰어에서 넣은 그림은 매번 사본을 만든다)
+                await tab.EvalTestAsync(FlattenSeedJs);
+                Task<string> raceSaved = ExpectSaved(tab);
+                string g8 = await tab.EvalTestAsync(EditJs(@"
+    var info = await window.__pkEdit.lines(3), line = null;
+    for (var i = 0; i < info.lines.length; i++) if (info.lines[i].text.indexOf('saved with the box') >= 0) line = info.lines[i];
+    var p1 = window.__pkEdit.apply([{ type: 'text', page: 2, line: line.id, oldText: line.text, text: 'Third page, edit and save at once.' }]);
+    var busy = window.__pkEdit.state().busy;
+    var p2 = app.downloadOrSave();
+    var ok = await p1;
+    await p2;
+    post('busy=' + busy + ';ok=' + ok + ';' + st());"), 60000);
+                await WithTimeout(raceSaved, 30000);
+                await Task.Delay(300);
+                Task<bool> raceReady = ExpectReady(tab);
+                tab.NavigateTo(tab.DocPath);
+                await WithTimeout(raceReady, 30000);
+                await Task.Delay(500);
+                string g9 = await tab.EvalTestAsync(EditSettledJs(3));
+                string g10 = await tab.EvalTestAsync(FlattenProbeJs);
+                bool raceOk = ProbeField(g8, "busy") == "true" && ProbeField(g8, "ok") == "true" && ProbeField(g9, "dirty") == "false" &&
+                              HasText(ProbeField(g9, "text"), "edit and save at once") && FlattenBaked(g10);
+                // (7-6) 입력 상자를 연 채 배율을 바꾸거나 쪽이 다시 그려져도 쳐 둔 글자가 남는다. 쳐 둔 글자가 있으면 "수정됨"이다
+                const string zoomTyped = "Zoom keeps this text.";
+                string z0 = await tab.EvalTestAsync(EditSpotsJs(3, "edit and save at once", covered));
+                if (!TwoInts(ProbeField(z0, "bt"), out btx, out bty) || !TwoInts(ProbeField(z0, "p"), out px, out py))
+                {
+                    SelftestLog("TOOL edit FAILED " + z0);
+                    return false;
+                }
+                await CdpClick(tab, btx, bty);
+                await Task.Delay(300);
+                await CdpMouse(tab, "mouseMoved", px, py, false);
+                await CdpMouse(tab, "mousePressed", px, py, true);
+                await CdpMouse(tab, "mouseReleased", px, py, true);
+                await Task.Delay(600);
+                string z1 = await tab.EvalTestAsync(EditStateJs());
+                await tab.EvalTestAsync(EditSelectAllJs());
+                await CdpType(tab, zoomTyped);
+                string z2 = await tab.EvalTestAsync(EditStateJs());
+                string z3 = await tab.EvalTestAsync(EditJs(@"
+    app.pdfViewer.currentScaleValue = String(Math.round(app.pdfViewer.currentScale * 125) / 100);
+    await wait(900);
+    post(st());"));
+                await CdpKey(tab, "Enter", "Enter", 13, 0);
+                string z4 = await tab.EvalTestAsync(EditSettledJs(3));
+                await CdpKey(tab, "Escape", "Escape", 27, 0);
+                bool zoomOk = ProbeField(z1, "box") == "text" && ProbeField(z1, "dirty") == "false" &&
+                              ProbeField(z2, "value") == zoomTyped && ProbeField(z2, "dirty") == "true" &&
+                              ProbeField(z3, "box") == "text" && ProbeField(z3, "value") == zoomTyped && ProbeField(z3, "attached") == "true" &&
+                              ProbeField(z3, "view") != ProbeField(z2, "view") &&
+                              ProbeField(z4, "undo") == "1" && HasText(ProbeField(z4, "text"), zoomTyped) && ProbeField(z4, "view") == ProbeField(z3, "view");
+                bool edgeOk = emptyOk && boxOk && guardOk && dirtyOk && raceOk && zoomOk;
+                SelftestLog("TOOL edit box and zoom → opened " + z1 + " → typed " + z2 + " → zoomed " + z3 + " → entered " + z4 + (zoomOk ? "" : "  FAILED"));
+                SelftestLog("TOOL edit edge cases → empty cover box " + g1 + " → clicked away " + g2 + (emptyOk ? "" : "  FAILED") +
+                            " | save with the box open " + g3 + " → " + g4 + (boxOk ? "" : "  FAILED") +
+                            " | guards " + g5 + (guardOk ? "" : "  FAILED") +
+                            " | failed edit keeps dirty " + g6 + " → " + g7 + (dirtyOk ? "" : "  FAILED") +
+                            " | edit and save at once " + g8 + " → reopened " + g9 + " " + g10 + (raceOk ? "" : "  FAILED"));
+                // (7-7) 입력 상자의 글자를 적용할 수 없으면(어느 글꼴에도 없는 글자) 저장은 하지 않고, 하지 않았다고 호스트에 알린다
+                //       (호스트는 "저장하고 닫기"를 기다리고 있을 수 있다). 파일은 그대로이고 상자도 그대로 남는다.
+                string k0 = await tab.EvalTestAsync(EditSpotsJs(3, "Zoom keeps", covered));
+                if (!TwoInts(ProbeField(k0, "bt"), out btx, out bty) || !TwoInts(ProbeField(k0, "p"), out px, out py))
+                {
+                    SelftestLog("TOOL edit FAILED " + k0);
+                    return false;
+                }
+                byte[] beforeSkip = File.ReadAllBytes(tab.DocPath);
+                await CdpClick(tab, btx, bty);
+                await Task.Delay(300);
+                await CdpMouse(tab, "mouseMoved", px, py, false);
+                await CdpMouse(tab, "mousePressed", px, py, true);
+                await CdpMouse(tab, "mouseReleased", px, py, true);
+                await Task.Delay(600);
+                await tab.EvalTestAsync(EditSelectAllJs());
+                await CdpType(tab, "No font has this: ͸");
+                var skipped = new TaskCompletionSource<string>();
+                tab.SaveFailedTcs = skipped;
+                tab.RequestSave();
+                string skipName = await WithTimeout(skipped.Task, 30000);
+                await Task.Delay(400);
+                string k1 = await tab.EvalTestAsync(EditStateJs());
+                bool fileSame = File.ReadAllBytes(tab.DocPath).SequenceEqual(beforeSkip);
+                await CdpKey(tab, "Escape", "Escape", 27, 0);
+                await CdpKey(tab, "Escape", "Escape", 27, 0);
+                string k2 = await tab.EvalTestAsync(EditStateJs());
+                // (7-8) 다른 저장이 도는 동안 온 저장 요청도 하지 않았다고 알린다 (그 상태를 흉내 낸다)
+                var blocked = new TaskCompletionSource<string>();
+                tab.SaveFailedTcs = blocked;
+                await tab.Core.ExecuteScriptAsync("window.PDFViewerApplication._saveInProgress = true;");
+                tab.RequestSave();
+                string blockedName = await WithTimeout(blocked.Task, 30000);
+                await tab.Core.ExecuteScriptAsync("window.PDFViewerApplication._saveInProgress = false;");
+                bool stillSame = File.ReadAllBytes(tab.DocPath).SequenceEqual(beforeSkip);
+                bool skipOk = skipName.Length > 0 && ProbeField(k1, "box") == "text" && ProbeField(k1, "busy") == "false" && ProbeField(k1, "dirty") == "true" && fileSame &&
+                              ProbeField(k2, "box") == "" && ProbeField(k2, "mode") == "" && blockedName.Length > 0 && stillSame;
+                SelftestLog("TOOL edit save skipped → reported for '" + skipName + "' " + k1 + " file untouched=" + fileSame + " → Esc " + k2 +
+                            " | save while saving → reported for '" + blockedName + "' file untouched=" + stillSame + (skipOk ? "" : "  FAILED"));
+                return textOk && coverOk && pendOk && edgeOk && skipOk;
+            }
+            catch (Exception ex)
+            {
+                SelftestLog("TOOL edit FAILED " + ex.Message);
+                return false;
+            }
+            finally
+            {
+                try { if (tab != null && docs.Contains(tab)) RemoveTab(tab); } catch { }
+            }
+        }
+
+        // 결과폴더\extra-edit 에 PDF와 같은 이름의 .js 를 넣어 두면, PDF를 열어 그 스크립트를 실행하고 저장한다
+        // (파일 자체를 고친다; 비교용 원본은 따로 둘 것). 스크립트는 async 함수의 몸통으로, 글자 고치기·가리고 쓰기 창구
+        // window.__pkEdit 을 쓴다. 돌려준 글자열이 로그의 "EDIT extra" 줄에 남는다.
+        async Task<bool> SelftestEditExtra()
+        {
+            string extra = Path.Combine(SelftestDir, "extra-edit");
+            if (!Directory.Exists(extra)) return true;
+            bool ok = true;
+            foreach (string pdf in Directory.GetFiles(extra, "*.pdf").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            {
+                string js = Path.ChangeExtension(pdf, ".js");
+                if (!File.Exists(js)) continue;
+                DocTab tab = null;
+                string name = Path.GetFileName(pdf);
+                try
+                {
+                    Flatten.TestOverride = true;
+                    tab = await NewTab(pdf);
+                    await WithTimeout(ExpectReady(tab), 30000);
+                    await Task.Delay(400);
+                    string body = File.ReadAllText(js, Encoding.UTF8);
+                    string r = await tab.EvalTestAsync("(async function () { function post(s) { chrome.webview.postMessage('testresult|' + s); } try { var r = await (async function () {\n" +
+                        body + "\n})(); post(String(r)); } catch (e) { post('error:' + (e && e.stack ? e.stack : e)); } })();", 90000);
+                    if (r.StartsWith("error", StringComparison.Ordinal)) ok = false;
+                    string saved = "";
+                    if (await tab.Core.ExecuteScriptAsync("!!window.__hostDirty") == "true")
+                    {
+                        Task<string> done = ExpectSaved(tab);
+                        tab.RequestSave();
+                        await WithTimeout(done, 30000);
+                        saved = "  [saved]";
+                    }
+                    SelftestLog("EDIT extra " + name + " → " + r.Replace("\r", " ").Replace("\n", " ") + saved);
+                }
+                catch (Exception ex) { SelftestLog("EDIT extra " + name + " FAILED " + ex.Message); ok = false; }
+                finally { try { if (tab != null && docs.Contains(tab)) RemoveTab(tab); } catch { } }
+            }
+            return ok;
+        }
+
         async Task<DocTab> FlattenTestTab(string source, string target)
         {
             File.Copy(source, target, true);
@@ -1811,15 +2215,15 @@ namespace PdfViewerApp
                 tab = await FlattenTestTab(source, Path.Combine(dir, "pages_edited.pdf"));
                 await tab.EvalTestAsync(FlattenSeedJs);
                 Task<string> pagesSaved = ExpectSaved(tab);
+                Task<bool> pagesReady = ExpectReady(tab);       // 쪽 편집 저장은 끝나면 스스로 저장된 파일을 다시 불러온다
                 await tab.Core.ExecuteScriptAsync("window.PDFViewerApplication.onSavePages({ data: { pageInfos: [{ document: null, includePages: [0, 1], pageIndices: [0, 1] }], copyLevels: null } });");
                 await WithTimeout(pagesSaved, 30000);
-                await Task.Delay(300);
-                Task<bool> pagesReady = ExpectReady(tab);
-                tab.NavigateTo(tab.DocPath);
                 string pagesEdited = await FlattenProbeAfter(tab, pagesReady);
                 string pageCount = await tab.EvalTestAsync("chrome.webview.postMessage('testresult|' + window.PDFViewerApplication.pagesCount);");
-                SelftestLog("TOOL flatten with pages removed → pages=" + pageCount + " " + pagesEdited);
-                if (pageCount != "2" || !FlattenBaked(pagesEdited)) ok = false;
+                // 다시 불러온 뒤에는 글자 고치기를 켤 수 있다 (쪽 편집이 남아 있는 동안은 막는다)
+                string pagesMode = await tab.EvalTestAsync(EditJs("    var m = window.__pkEdit.mode('text'); window.__pkEdit.mode(''); post('mode=' + (m || '') + ';dirty=' + !!window.__hostDirty);"));
+                SelftestLog("TOOL flatten with pages removed → pages=" + pageCount + " " + pagesEdited + " → after the automatic reload " + pagesMode);
+                if (pageCount != "2" || !FlattenBaked(pagesEdited) || ProbeField(pagesMode, "mode") != "text" || ProbeField(pagesMode, "dirty") != "false") ok = false;
                 RemoveTab(tab);
 
                 // (자) 합치기처럼 문서를 다시 만들어 불러온 뒤 저장: 그 전에 넣어 둔 서명·그림이 저장할 때 박혀야 한다
@@ -1859,7 +2263,9 @@ namespace PdfViewerApp
                 tab = null;
 
                 if (!await SelftestSignatureTool(source, dir)) ok = false;
+                if (!await SelftestEditTool(source, dir)) ok = false;
                 if (!await SelftestFlattenExtra()) ok = false;
+                if (!await SelftestEditExtra()) ok = false;
             }
             catch (Exception ex)
             {
@@ -3351,12 +3757,14 @@ namespace PdfViewerApp
             return r;
         }
 
-        public async Task<string> EvalTestAsync(string js)
+        public Task<string> EvalTestAsync(string js) { return EvalTestAsync(js, 20000); }
+
+        public async Task<string> EvalTestAsync(string js, int timeoutMs)
         {
             var tcs = new TaskCompletionSource<string>();
             TestResultTcs = tcs;
             await Core.ExecuteScriptAsync(js);
-            return await MainForm.WithTimeout(tcs.Task, 20000);
+            return await MainForm.WithTimeout(tcs.Task, timeoutMs);
         }
 
         // ---------- 뷰어의 요청 처리: 정적 파일, 시작 화면, 문서 바이트, 저장, 내보내기 ----------
@@ -3466,6 +3874,18 @@ namespace PdfViewerApp
                     return;
                 }
                 e.Response = env.CreateWebResourceResponse(null, 404, "Not Found", "Content-Type: text/plain");
+                return;
+            }
+
+            if (path.StartsWith("/fontsubset"))
+            {
+                // 글자 고치기: 문서의 글꼴에 없는 글자를 그릴 글꼴 조각 (설치된 글꼴에서 필요한 글자만 잘라 준다)
+                string fontErr;
+                byte[] fontReq = ReadBody(e, out fontErr);
+                string fontJson;
+                try { fontJson = FontSubset.Handle(fontReq == null ? "" : Encoding.UTF8.GetString(fontReq)); }
+                catch (Exception ex) { Program.Log("fontsubset error: " + ex); fontJson = Util.JsonResult(false, null, ex.Message, false); }
+                RespondJson(e, env, fontJson);
                 return;
             }
 

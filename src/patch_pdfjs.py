@@ -1,15 +1,17 @@
 # pdf.js 배포본에 이 프로그램의 패치를 넣는다 (pdf.js 를 새 버전으로 바꾸면 다시 실행).
 #   1) 페이지 회전 저장  : SaveDocument 가 pageRotations 를 받아 페이지 사전의 /Rotate 를 바꿔 증분 저장에 포함
 #   2) 서명·주석 박아 넣기: SaveDocument 가 pkFlatten 을 받아, 주석의 모양(AP)을 쪽 내용으로 옮기고 주석 목록에서 뺀다
-#   - build/pdf.worker.mjs : 위 두 가지의 실제 처리
-#   - build/pdf.mjs        : saveDocument 메시지에 transport.pageRotations / transport.pkFlatten 을 실어 보냄
-# 이전 판(v1: 회전 저장만)으로 패치된 파일은 먼저 원래대로 되돌린 뒤 새 판을 넣는다.
+#   3) 글자 고치기·가리고 쓰기: SaveDocument 가 pkEdits 를 받아 쪽 내용을 고쳐 쓴다 (실제 처리는 pk_edit.js, 이 스크립트가 끼워 넣는다)
+#   - build/pdf.worker.mjs : 위 세 가지의 실제 처리
+#   - build/pdf.mjs        : saveDocument 메시지에 transport.pageRotations / pkFlatten / pkEdits 를 실어 보냄
+# 이전 판(v1: 회전 저장만, v2: + 박아 넣기)으로 패치된 파일은 먼저 원래대로 되돌린 뒤 새 판을 넣는다.
 # 실행:  python3 patch_pdfjs.py <pdfjs 폴더>
 import sys, os
 
 root = sys.argv[1]
 MARK = "PDFVIEWER-PATCH"
-VERSION = MARK + " v2"
+V2MARK = MARK + " v2"
+VERSION = MARK + " v3"
 
 # ---------------------------------------------------------------------------------------------
 # v1 (되돌리기용: 예전에 넣었던 문자열 그대로)
@@ -640,8 +642,93 @@ V2_MAIN = [
     (
         MAIN_SAVE,
         MAIN_SAVE +
-        '      pageRotations: this.pageRotations || null, /* ' + VERSION + ' */\n'
+        '      pageRotations: this.pageRotations || null, /* ' + V2MARK + ' */\n'
         '      pkFlatten: this.pkFlatten || null, /* ' + MARK + ' */\n',
+    ),
+]
+
+# ---------------------------------------------------------------------------------------------
+# v3: v2 + 글자 고치기·가리고 쓰기 (pk_edit.js)
+# ---------------------------------------------------------------------------------------------
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pk_edit.js"), encoding="utf-8") as f:
+    EDIT_SRC = f.read().replace("\r\n", "\n")
+if VERSION not in EDIT_SRC or HELPERS_ANCHOR in EDIT_SRC:
+    raise SystemExit("pk_edit.js: the version mark is missing, or it contains the anchor text")
+
+
+def swap(s, old, new):
+    if s.count(old) != 1:
+        raise SystemExit("v3: expected exactly one occurrence of:\n" + old)
+    return s.replace(old, new)
+
+
+HELPERS3 = swap(HELPERS, "/* " + V2MARK + ":", "/* " + VERSION + ":")
+# 글자 고치기가 새로 쓴 쪽 내용은 q/Q 짝이 맞으므로, 박아 넣기는 자기가 연 q 하나만 닫으면 된다
+HELPERS3 = swap(HELPERS3,
+                "        unclosed = await pkUnclosedSaves(page, xref);\n",
+                "        unclosed = pkEditedPages.has(pageIndex) ? 1 : await pkUnclosedSaves(page, xref);\n")
+# 같은 저장에서 글자 고치기가 쪽의 자원 사전을 새로 만들었으면(글꼴을 더한 경우) 그것을 바탕으로 삼는다
+HELPERS3 = swap(HELPERS3,
+                "      const baseResources = page.resources;\n",
+                "      const pkChangedResources = pageChanged ? changedDict.getRaw(\"Resources\") : null;\n"
+                "      const baseResources = pkChangedResources instanceof Dict ? pkChangedResources : page.resources;\n")
+V3_HEAD = swap(V2_WORKER[2][1],
+               'handler.on("PkFlattenResult", function () {',
+               'handler.on("PkTextLines", function ({ pageIndex }) { /* ' + MARK + ': 한 쪽의 고칠 수 있는 줄들 */\n'
+               '      return pkTextLines(pdfManager, handler, pageIndex);\n'
+               '    });\n'
+               '    handler.on("PkEditPlan", function ({ edits }) { /* ' + MARK + ': 글꼴 조각이 필요한 글자들 */\n'
+               '      return pkEditPlan(pdfManager, handler, edits);\n'
+               '    });\n'
+               '    handler.on("PkEditResult", function () { /* ' + MARK + ': 방금 저장에서 고친 결과 (한 번 읽으면 지운다) */\n'
+               '      const last = pkEditLast;\n'
+               '      pkEditLast = null;\n'
+               '      return last;\n'
+               '    });\n'
+               '    handler.on("PkFlattenResult", function () {')
+V3_HEAD = swap(V3_HEAD,
+               '      pkFlatten = null /* ' + MARK + ' */\n',
+               '      pkFlatten = null, /* ' + MARK + ' */\n'
+               '      pkEdits = null /* ' + MARK + ' */\n')
+V3_HEAD = swap(V3_HEAD,
+               '      pkFlattenLast = null;\n'
+               '      if (pkFlatten && !isPureXfa && annotationStorage instanceof Map) {\n',
+               '      pkFlattenLast = null;\n'
+               '      pkEditLast = null;\n'
+               '      pkEditedPages.clear();\n'
+               '      if (pkFlatten && !isPureXfa && annotationStorage instanceof Map) {\n')
+V3_AFTER = swap(V2_WORKER[3][1],
+                '      /* ' + MARK + ': 서명·주석 박아 넣기 */\n',
+                '      /* ' + MARK + ': 글자 고치기·가리고 쓰기 (박아 넣기보다 먼저: 박아 넣기는 고친 쪽 내용 뒤에 덧붙인다) */\n'
+                '      if (pkEdits && !isPureXfa) {\n'
+                '        try {\n'
+                '          pkEditLast = await pkApplyEdits({\n'
+                '            pdfManager,\n'
+                '            xref,\n'
+                '            changes,\n'
+                '            handler,\n'
+                '            acroForm,\n'
+                '            options: pkEdits\n'
+                '          });\n'
+                '        } catch (ex) {\n'
+                '          pkEditLast = { done: 0, failed: 1, errors: [String(ex)], pages: [] };\n'
+                '          warn(`pkApplyEdits: "${ex}".`);\n'
+                '        }\n'
+                '      }\n'
+                '      /* ' + MARK + ': 서명·주석 박아 넣기 */\n')
+V3_WORKER = [
+    V2_WORKER[0],
+    (HELPERS_ANCHOR, HELPERS3 + EDIT_SRC + HELPERS_ANCHOR),
+    (SAVE_HEAD, V3_HEAD),
+    (SAVE_AFTER_PROMISES, V3_AFTER),
+]
+V3_MAIN = [
+    (
+        MAIN_SAVE,
+        MAIN_SAVE +
+        '      pageRotations: this.pageRotations || null, /* ' + VERSION + ' */\n'
+        '      pkFlatten: this.pkFlatten || null, /* ' + MARK + ' */\n'
+        '      pkEdits: this.pkEdits || null, /* ' + MARK + ' */\n',
     ),
 ]
 
@@ -664,18 +751,34 @@ def revert(s, pairs, path):
     return s
 
 
-def patch(path, v1, v2):
+def patch(path, v1, v2, v3):
     with open(path, encoding="utf-8") as f:
         s = f.read()
     if VERSION in s:
-        print("already patched:", path)
+        # 같은 판이라도 pk_edit.js 가 바뀌었으면 다시 넣는다 (개발 중에 고친 것을 반영하기 위해)
+        if all(s.count(new) == 1 for _, new in v3):
+            print("already patched:", path)
+            return
+        marks = (VERSION + ": 서명·주석 박아 넣기", "class WorkerMessageHandler {\n")
+        a, b = s.find("/* " + marks[0]), s.find(marks[1])
+        if a < 0 or b < a:
+            raise SystemExit("the same patch version with different contents, and it cannot be replaced: " + path)
+        s = s[:a] + HELPERS3 + EDIT_SRC + s[b:]
+        if not all(s.count(new) == 1 for _, new in v3):
+            raise SystemExit("the same patch version with different contents: " + path)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(s)
+        print("patch refreshed:", path)
         return
-    if MARK in s:
+    if V2MARK in s:
+        s = revert(s, v2, path)
+        print("v2 patch removed:", path)
+    elif MARK in s:
         s = revert(s, v1, path)
-        if MARK in s:
-            raise SystemExit("unknown older patch in " + path)
-        print("old patch removed:", path)
-    s = apply(s, v2, path)
+        print("v1 patch removed:", path)
+    if MARK in s:
+        raise SystemExit("unknown older patch in " + path)
+    s = apply(s, v3, path)
     if VERSION not in s:
         raise SystemExit("version mark missing after patching " + path)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
@@ -683,6 +786,6 @@ def patch(path, v1, v2):
     print("patched:", path)
 
 
-patch(os.path.join(root, "build", "pdf.worker.mjs"), V1_WORKER, V2_WORKER)
-patch(os.path.join(root, "build", "pdf.mjs"), V1_MAIN, V2_MAIN)
+patch(os.path.join(root, "build", "pdf.worker.mjs"), V1_WORKER, V2_WORKER, V3_WORKER)
+patch(os.path.join(root, "build", "pdf.mjs"), V1_MAIN, V2_MAIN, V3_MAIN)
 print("done")

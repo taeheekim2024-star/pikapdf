@@ -51,9 +51,9 @@ if (-not (Test-Path (Join-Path $root 'WebView2Loader.dll'))) {
     Remove-Item $zipCopy -Force
 }
 
-# pdf.js 패치: 회전 저장, 서명·주석 박아 넣기. 지금 판(src/patch_pdfjs.py 의 VERSION)이 이미 들어 있으면 건너뛴다.
+# pdf.js 패치: 회전 저장, 서명·주석 박아 넣기, 글자 고치기·가리고 쓰기. 지금 판(src/patch_pdfjs.py 의 VERSION)이 이미 들어 있으면 건너뛴다.
 # 예전 판으로 패치된 파일이면 스크립트가 먼저 되돌린 뒤 새로 넣는다. (VERSION 을 올리면 아래 문자열도 함께 올릴 것)
-$marker = Select-String -Path (Join-Path $pdfjsDir 'build\pdf.worker.mjs') -Pattern 'PDFVIEWER-PATCH v2' -SimpleMatch -Quiet
+$marker = Select-String -Path (Join-Path $pdfjsDir 'build\pdf.worker.mjs') -Pattern 'PDFVIEWER-PATCH v3' -SimpleMatch -Quiet
 if (-not $marker) {
     $patch = Join-Path $root 'src\patch_pdfjs.py'
     $py = Get-Command python -ErrorAction SilentlyContinue
