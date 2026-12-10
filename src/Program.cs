@@ -153,7 +153,7 @@ namespace PdfViewerApp
     class MainForm : Form
     {
         public const string AppName = "PDF 뷰어";
-        public const string AppVersion = "1.4.0";
+        public const string AppVersion = "1.4.1";
         public static readonly string BaseDir = AppDomain.CurrentDomain.BaseDirectory;
         // 설정·최근 문서·백업·브라우저 프로필이 놓이는 폴더. 자체 시험 때는 결과 폴더 안으로 바꾼다 (Program.Main)
         public static string DataDir = Path.Combine(
@@ -486,6 +486,7 @@ namespace PdfViewerApp
                 }
                 // 프로젝트 공지는 미리 받아 둔다 (시작 화면이 열리면 바로 쓰도록)
                 var noticeTask = Notice.Fetch(SelftestDir);
+                SelftestLog("INIT net protocol=" + System.Net.ServicePointManager.SecurityProtocol);
 
                 var files = new List<string>();
                 foreach (var f in startFiles)
@@ -1335,6 +1336,13 @@ namespace PdfViewerApp
                 SelftestLog("TOOLS " + (only ? "OK" : "FAIL") + " (edit only)");
                 return only;
             }
+            // only-ink.txt 가 있으면 그리기 시험만 한다
+            if (File.Exists(Path.Combine(dir, "only-ink.txt")))
+            {
+                bool only = await SelftestInkTool(doc.DocPath, dir);
+                SelftestLog("TOOLS " + (only ? "OK" : "FAIL") + " (ink only)");
+                return only;
+            }
             try
             {
                 // 회전 저장 → 다시 불러옴 → 1쪽 rotate 확인
@@ -2014,6 +2022,580 @@ namespace PdfViewerApp
             return ok;
         }
 
+        // ---------- 자체 시험: 그리기 (획마다 따로 된 그림, 선을 눌러 고르기) ----------
+
+        const string InkLibJs = @"
+    var ui = app.pdfViewer._layerProperties.annotationEditorUIManager;
+    function ist() {
+      var l = window.__pkInk.list(1), s = [];
+      s.push('n=' + l.length);
+      s.push('sel=' + l.filter(function (e) { return e.selected; }).map(function (e) { return e.id; }).join(','));
+      s.push('strokes=' + l.map(function (e) { return e.strokes; }).join(','));
+      s.push('saved=' + l.filter(function (e) { return e.saved; }).length);
+      s.push('ids=' + l.map(function (e) { return e.id; }).join(','));
+      for (var i = 0; i < l.length; i++) { s.push('on_' + l[i].id + '=' + (l[i].on || []).join(',')); s.push('box_' + l[i].id + '=' + l[i].box.join(',')); }
+      s.push('mode=' + ui.getMode());
+      s.push('dirty=' + !!window.__hostDirty);
+      s.push('hot=' + window.__pkInk.hot());
+      s.push('pend=' + window.__pkInk.pend());
+      s.push('hooked=' + window.__pkInk.hooked());
+      s.push('free=' + document.querySelectorAll('#viewer .freeTextEditor').length);
+      s.push('hotcls=' + document.querySelectorAll('#viewer .inkEditor.pkInkHot').length);
+      s.push('drawing=' + document.querySelectorAll('#viewer .annotationEditorLayer.drawing').length);
+      // 여기서 잰 선의 자리가 화면에 그려진 선과 얼마나 어긋나는가 (가운데의 어긋남 px, 크기의 어긋남 px; 잴 수 없으면 -1)
+      var devC = 0, devS = 0, meas = 0;
+      l.forEach(function (e) {
+        if (!e.geo || !e.svg) return;
+        meas++;
+        devC = Math.max(devC, Math.abs(e.geo[0] + e.geo[2] - e.svg[0] - e.svg[2]) / 2, Math.abs(e.geo[1] + e.geo[3] - e.svg[1] - e.svg[3]) / 2);
+        devS = Math.max(devS, Math.abs((e.geo[2] - e.geo[0]) - (e.svg[2] - e.svg[0])), Math.abs((e.geo[3] - e.geo[1]) - (e.svg[3] - e.svg[1])));
+      });
+      s.push('fit=' + (meas === l.length ? devC.toFixed(2) : '-1'));
+      s.push('fitsize=' + (meas === l.length ? devS.toFixed(2) : '-1'));
+      // 쪽 전체나 문서 칸에 브라우저의 초점 테두리(검은 틀)가 보이는가
+      var a = document.activeElement, big = !!a && !!a.matches && a.matches('.annotationEditorLayer, #viewerContainer, #viewer, .page, body');
+      s.push('ring=' + (big && a.matches(':focus-visible') && getComputedStyle(a).outlineStyle !== 'none' ? 1 : 0));
+      s.push('act=' + (a ? a.tagName + (a.id ? '#' + a.id : '') + '.' + String(a.className && a.className.baseVal != null ? a.className.baseVal : a.className).split(/\s+/).slice(0, 2).join('.') : '-'));
+      return s.join(';');
+    }
+    function onLayer(x, y) { var el = document.elementFromPoint(x, y); return !!el && el.classList.contains('annotationEditorLayer'); }
+    // 누를 그림: 선 위의 점이 도구 설정 창 같은 것에 가려지지 않았고, 그 점에 다른 그림의 선이 겹쳐 있지 않은 첫 그림
+    // (B 의 한가운데에서는 F 가 시작한다: 두 선이 만나는 점을 누르면 어느 쪽이 골라져도 맞다 → 시험에서는 그런 점을 피한다)
+    function pickable() {
+      var p = null;
+      window.__pkInk.list(1).forEach(function (e) {
+        if (p || !e.on || !onLayer(e.on[0], e.on[1])) return;
+        for (var dx = -4; dx <= 4; dx += 4) for (var dy = -4; dy <= 4; dy += 4) { var h = window.__pkInk.at(1, e.on[0] + dx, e.on[1] + dy); if (h && h !== e.id) return; }
+        if (window.__pkInk.at(1, e.on[0], e.on[1]) === e.id) p = e;
+      });
+      return 'pick=' + (p ? p.id : '') + ';pickAt=' + (p ? p.on.join(',') : '');
+    }
+    function drawn(n) { var l = window.__pkInk.list(1); return l.length === n && l.every(function (e) { return e.svg; }); }
+";
+
+        static string InkJs(string body) { return EditJs(InkLibJs + body); }
+
+        static string InkStateJs() { return InkJs("    await wait(300);\n    post(ist());"); }
+
+        static string InkModeJs(int mode)
+        {
+            return InkJs(@"
+    app.eventBus.dispatch('switchannotationeditormode', { source: app, mode: " + mode + @" });
+    await until(function () { return ui.getMode() === " + mode + @"; }, 5000);
+    await wait(700);
+    post(ist());");
+        }
+
+        // 1쪽이 보이는 자리에서 시험에 쓸 기준점 (쪽의 왼쪽 위에서 조금 들어간 곳)
+        static string InkBaseJs()
+        {
+            return InkJs(@"
+    app.page = 1;
+    await wait(600);
+    var pv = app.pdfViewer.getPageView(0), r = pv.div.getBoundingClientRect(), box = document.getElementById('viewerContainer').getBoundingClientRect();
+    var bx = Math.round(Math.max(r.left, box.left) + 90), by = Math.round(Math.max(r.top, box.top) + 110);
+    var fits = bx + 340 < Math.min(r.right, box.right) && by + 240 < Math.min(r.bottom, box.bottom, innerHeight);
+    post('bx=' + bx + ';by=' + by + ';fits=' + fits + ';ink=' + center('editorInkButton') + ';page=' + [r.left, r.top, r.right, r.bottom].map(Math.round).join(',') +
+      ';view=' + [box.left, box.top, box.right, box.bottom, innerWidth, innerHeight].map(Math.round).join(',') + ';rot=' + app.pdfViewer.pagesRotation);");
+        }
+
+        static async Task CdpMouseMod(DocTab tab, string type, int x, int y, bool leftDown, int modifiers)
+        {
+            bool press = type != "mouseMoved";
+            string json = "{\"type\":\"" + type + "\",\"x\":" + x + ",\"y\":" + y + ",\"modifiers\":" + modifiers + ",\"button\":\"" + (press || leftDown ? "left" : "none") + "\",\"buttons\":" +
+                          (type == "mousePressed" || (type == "mouseMoved" && leftDown) ? "1" : "0") + ",\"clickCount\":" + (press ? "1" : "0") + ",\"pointerType\":\"mouse\"}";
+            await tab.Core.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", json);
+            await Task.Delay(60);
+        }
+
+        static async Task CdpClickMod(DocTab tab, int x, int y, int modifiers)
+        {
+            await CdpMouseMod(tab, "mouseMoved", x, y, false, modifiers);
+            await CdpMouseMod(tab, "mousePressed", x, y, true, modifiers);
+            await CdpMouseMod(tab, "mouseReleased", x, y, true, modifiers);
+        }
+
+        // 누른 채 점들을 차례로 지나가며 끈다 (획 긋기, 그림 옮기기)
+        static async Task CdpStroke(DocTab tab, params int[] pts)
+        {
+            await CdpMouse(tab, "mouseMoved", pts[0], pts[1], false);
+            await CdpMouse(tab, "mousePressed", pts[0], pts[1], true);
+            for (int i = 2; i + 1 < pts.Length; i += 2)
+            {
+                int x0 = pts[i - 2], y0 = pts[i - 1], x1 = pts[i], y1 = pts[i + 1];
+                int steps = Math.Max(1, Math.Max(Math.Abs(x1 - x0), Math.Abs(y1 - y0)) / 12);
+                for (int s = 1; s <= steps; s++) await CdpMouse(tab, "mouseMoved", x0 + (x1 - x0) * s / steps, y0 + (y1 - y0) * s / steps, true);
+            }
+            await CdpMouse(tab, "mouseReleased", pts[pts.Length - 2], pts[pts.Length - 1], true);
+            await Task.Delay(150);
+        }
+
+        static int InkCount(string state)
+        {
+            int n;
+            return int.TryParse(ProbeField(state, "n"), out n) ? n : -1;
+        }
+
+        static string[] InkIds(string state)
+        {
+            return ProbeField(state, "ids").Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        // 앞 상태에 없던 그림 (방금 그은 획)
+        static string InkNew(string before, string after)
+        {
+            var old = new HashSet<string>(InkIds(before));
+            foreach (string id in InkIds(after)) if (!old.Contains(id)) return id;
+            return "";
+        }
+
+        static bool InkOn(string state, string id, out int x, out int y)
+        {
+            return TwoInts(ProbeField(state, "on_" + id), out x, out y);
+        }
+
+        static bool InkBox(string state, string id, out int[] box)
+        {
+            box = new int[4];
+            string[] parts = ProbeField(state, "box_" + id).Split(',');
+            if (parts.Length != 4) return false;
+            for (int i = 0; i < 4; i++) if (!int.TryParse(parts[i], out box[i])) return false;
+            return true;
+        }
+
+        // 여기서 잰 선의 자리가 화면에 그려진 선과 맞는가 (가운데·크기 모두 1 px 안)
+        static bool InkFitOk(string state)
+        {
+            double c, z;
+            return double.TryParse(ProbeField(state, "fit"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out c) &&
+                   double.TryParse(ProbeField(state, "fitsize"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out z) &&
+                   c >= 0 && c <= 1.0 && z >= 0 && z <= 1.0;
+        }
+
+        static string InkFit(string state) { return ProbeField(state, "fit") + "/" + ProbeField(state, "fitsize"); }
+
+        static bool InkAllSingle(string state)
+        {
+            string[] parts = ProbeField(state, "strokes").Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+            return parts.Length > 0 && parts.All(p => p == "1");
+        }
+
+        async Task<bool> SelftestInkTool(string source, string dir)
+        {
+            DocTab tab = null;
+            try
+            {
+                bool ok = true;
+                tab = await FlattenTestTab(source, Path.Combine(dir, "ink.pdf"));
+                string b0 = await tab.EvalTestAsync(InkBaseJs());
+                int bx, by, ibx, iby;
+                if (ProbeField(b0, "fits") != "true" || !int.TryParse(ProbeField(b0, "bx"), out bx) || !int.TryParse(ProbeField(b0, "by"), out by) ||
+                    !TwoInts(ProbeField(b0, "ink"), out ibx, out iby))
+                {
+                    SelftestLog("TOOL ink FAILED (no room to draw) " + b0);
+                    return false;
+                }
+                // (1) 도구 줄의 그리기 단추 → 그리기 도구. 편집 층이 생기면서 "획마다 끝내기"가 걸려 있다
+                await CdpClick(tab, ibx, iby);
+                string s0 = await tab.EvalTestAsync(InkJs("    await until(function () { return ui.getMode() === 15; }, 4000);\n    await wait(700);\n    post(ist());"));
+                bool byButton = ProbeField(s0, "mode") == "15";
+                if (!byButton) s0 = await tab.EvalTestAsync(InkModeJs(15));
+                string room = await tab.EvalTestAsync(InkJs("    post('free=' + [[" + bx + "," + by + "],[" + (bx + 330) + "," + by + "],[" + bx + "," + (by + 230) + "],[" + (bx + 330) + "," + (by + 230) +
+                    "]].every(function (p) { return onLayer(p[0], p[1]); }));"));
+                bool startOk = ProbeField(s0, "mode") == "15" && ProbeField(s0, "hooked") == "true" && InkCount(s0) == 0 && ProbeField(s0, "dirty") == "false" && ProbeField(room, "free") == "true";
+                SelftestLog("TOOL ink start → " + b0 + " → button=" + byButton + " " + s0 + " → " + room + (startOk ? "" : "  FAILED"));
+                if (!startOk) ok = false;
+
+                // (2) 획 셋(가로줄 A, 그 아래 가로줄 B, 오른쪽에 네모 D)과 네모 안의 줄 E → 그림 넷, 저마다 획 하나, 고른 것 없음
+                //     (전에는 넷이 한 그림이 되었고, 다른 그림의 네모 안에서는 그릴 수 없었다)
+                await CdpStroke(tab, bx, by, bx + 120, by);
+                string s1 = await tab.EvalTestAsync(InkStateJs());
+                await CdpStroke(tab, bx, by + 60, bx + 120, by + 60);
+                string s2 = await tab.EvalTestAsync(InkStateJs());
+                await CdpStroke(tab, bx + 200, by, bx + 320, by, bx + 320, by + 100, bx + 200, by + 100, bx + 200, by + 3);
+                string s3 = await tab.EvalTestAsync(InkStateJs());
+                await CdpStroke(tab, bx + 230, by + 50, bx + 290, by + 50);
+                string s4 = await tab.EvalTestAsync(InkStateJs());
+                string idA = InkNew(s0, s1), idB = InkNew(s1, s2), idD = InkNew(s2, s3), idE = InkNew(s3, s4);
+                bool drawOk = InkCount(s1) == 1 && InkCount(s2) == 2 && InkCount(s3) == 3 && InkCount(s4) == 4 && InkAllSingle(s4) && ProbeField(s4, "sel") == "" &&
+                              ProbeField(s1, "dirty") == "true" && ProbeField(s4, "drawing") == "0" && idA != "" && idB != "" && idD != "" && idE != "" && InkFitOk(s4);
+                SelftestLog("TOOL ink strokes → fit " + InkFit(s4) + " → " + s1 + " → " + s2 + " → " + s3 + " → " + s4 + (drawOk ? "" : "  FAILED"));
+                if (!drawOk) { ok = false; return false; }
+                int ax, ay, ex, ey, bX, bY;
+                if (!InkOn(s4, idA, out ax, out ay) || !InkOn(s4, idE, out ex, out ey) || !InkOn(s4, idB, out bX, out bY))
+                {
+                    SelftestLog("TOOL ink FAILED (no point on the strokes) " + s4);
+                    return false;
+                }
+                await tab.CaptureShotPublic("18_ink_strokes.png");
+
+                // (3) 마우스를 A 의 선 위에 올리면 테두리 표시가 붙고, 빈 곳으로 치우면 사라진다
+                await CdpMouse(tab, "mouseMoved", ax - 20, ay + 25, false);
+                await CdpMouse(tab, "mouseMoved", ax, ay, false);
+                await Task.Delay(300);
+                string h1 = await tab.EvalTestAsync(InkStateJs());
+                await tab.CaptureShotPublic("18b_ink_hover.png");
+                await CdpMouse(tab, "mouseMoved", ax, ay + 30, false);
+                await Task.Delay(300);
+                string h2 = await tab.EvalTestAsync(InkStateJs());
+                bool hoverOk = ProbeField(h1, "hot") == idA && ProbeField(h1, "hotcls") == "1" && ProbeField(h2, "hot") == "" && ProbeField(h2, "hotcls") == "0";
+                // (4) A 의 선을 누른다 → A 만 골라진다 (점이 찍히지 않는다). E 의 선을 누른다(D 의 네모 안) → E 만
+                await CdpClick(tab, ax, ay);
+                string p1 = await tab.EvalTestAsync(InkStateJs());
+                await tab.CaptureShotPublic("19_ink_selected.png");
+                await CdpClick(tab, ex, ey);
+                string p2 = await tab.EvalTestAsync(InkStateJs());
+                // (5) 고른 채 빈 곳을 누른다 (D 의 네모 안, 선이 없는 곳) → 고른 것만 풀린다
+                await CdpClick(tab, bx + 215, by + 22);
+                string p3 = await tab.EvalTestAsync(InkStateJs());
+                // (6) D 의 선을 눌러 고른 뒤, 그 네모 안에 있는 E 의 선을 누른다 → E 로 바뀐다
+                await CdpClick(tab, bx + 260, by);
+                string p4 = await tab.EvalTestAsync(InkStateJs());
+                await CdpClick(tab, ex, ey);
+                await Task.Delay(200);
+                string p5 = await tab.EvalTestAsync(InkStateJs());
+                // (7) Ctrl 을 누른 채 A 의 선 → A 와 E 둘 다. Ctrl 을 누른 채 E 의 선 → E 가 빠진다
+                await CdpClickMod(tab, ax, ay, 2);
+                string p6 = await tab.EvalTestAsync(InkStateJs());
+                await CdpClickMod(tab, ex, ey, 2);
+                await Task.Delay(200);
+                string p7 = await tab.EvalTestAsync(InkStateJs());
+                var both = new HashSet<string>(ProbeField(p6, "sel").Split(','));
+                bool pickOk = ProbeField(p1, "sel") == idA && InkCount(p1) == 4 && ProbeField(p2, "sel") == idE && ProbeField(p3, "sel") == "" && InkCount(p3) == 4 &&
+                              ProbeField(p4, "sel") == idD && ProbeField(p5, "sel") == idE && both.Count == 2 && both.Contains(idA) && both.Contains(idE) &&
+                              ProbeField(p7, "sel") == idA && InkCount(p7) == 4 && ProbeField(p7, "pend") == "";
+                SelftestLog("TOOL ink pick → hover " + ProbeField(h1, "hot") + "/" + ProbeField(h1, "hotcls") + " off " + ProbeField(h2, "hot") + "/" + ProbeField(h2, "hotcls") +
+                    " → A " + ProbeField(p1, "sel") + " n=" + InkCount(p1) + " → E " + ProbeField(p2, "sel") + " → empty '" + ProbeField(p3, "sel") + "' n=" + InkCount(p3) +
+                    " → D " + ProbeField(p4, "sel") + " → E inside D's frame " + ProbeField(p5, "sel") + " → ctrl+A " + ProbeField(p6, "sel") + " → ctrl+E " + ProbeField(p7, "sel") +
+                    (hoverOk && pickOk ? "" : "  FAILED"));
+                if (!hoverOk || !pickOk) ok = false;
+
+                // (8) 고른 것을 풀고, B 의 선 위에서 끌기 시작한다 → 새 획 F 가 그어진다 (B 가 골라지지 않는다)
+                await CdpClick(tab, bx + 60, by + 150);
+                string d0 = await tab.EvalTestAsync(InkStateJs());
+                await CdpStroke(tab, bX, bY, bX, bY + 25, bX, bY + 50);
+                string d1 = await tab.EvalTestAsync(InkStateJs());
+                string idF = InkNew(d0, d1);
+                // (9) Ctrl+Z → F 가 빠진다, Ctrl+Y → 돌아온다
+                await CdpKey(tab, "z", "KeyZ", 90, 2);
+                string d2 = await tab.EvalTestAsync(InkStateJs());
+                await CdpKey(tab, "y", "KeyY", 89, 2);
+                string d3 = await tab.EvalTestAsync(InkStateJs());
+                // (10) A 를 고르고 → 를 누른다 → A 만 오른쪽으로 조금 옮겨지고, 화면은 그대로다 (쪽이 넘어가지 않는다). Ctrl+→ → 더 크게 옮겨진다.
+                //      Ctrl+Z → 제자리. Delete → A 만 지워진다, Ctrl+Z → 돌아온다
+                await CdpClick(tab, ax, ay);
+                string d4 = await tab.EvalTestAsync(InkStateJs());
+                string scrollJs = InkJs("    var vc = document.getElementById('viewerContainer');\n    post('top=' + Math.round(vc.scrollTop) + ',left=' + Math.round(vc.scrollLeft) + ',page=' + app.page);");
+                string w0 = await tab.EvalTestAsync(scrollJs);
+                await CdpKey(tab, "ArrowRight", "ArrowRight", 39, 0);
+                await Task.Delay(300);
+                string d4a = await tab.EvalTestAsync(InkStateJs());
+                string w1 = await tab.EvalTestAsync(scrollJs);
+                await CdpKey(tab, "ArrowRight", "ArrowRight", 39, 2);
+                await Task.Delay(300);
+                string d4c = await tab.EvalTestAsync(InkStateJs());
+                string w2 = await tab.EvalTestAsync(scrollJs);
+                await Task.Delay(1300);      // (글쇠로 옮긴 것은 1초 뒤에야 되돌리기 목록에 들어간다)
+                await CdpKey(tab, "z", "KeyZ", 90, 2);
+                string d4b = await tab.EvalTestAsync(InkStateJs());
+                await CdpKey(tab, "Delete", "Delete", 46, 0);
+                string d5 = await tab.EvalTestAsync(InkStateJs());
+                await CdpKey(tab, "z", "KeyZ", 90, 2);
+                string d6 = await tab.EvalTestAsync(InkStateJs());
+                int[] aBox0, aBox1, aBox2, aBox3, bBox0, bBox1;
+                bool keyOk = InkBox(d4, idA, out aBox0) & InkBox(d4a, idA, out aBox1) & InkBox(d4c, idA, out aBox3) & InkBox(d4b, idA, out aBox2) & InkBox(d4, idB, out bBox0) & InkBox(d4c, idB, out bBox1);
+                keyOk = keyOk && aBox1[0] - aBox0[0] >= 1 && aBox1[0] - aBox0[0] <= 3 && aBox1[1] == aBox0[1] && aBox3[0] - aBox1[0] >= 6 && aBox3[0] - aBox1[0] <= 16 && aBox3[1] == aBox0[1] &&
+                        aBox2[0] == aBox0[0] && aBox2[1] == aBox0[1] && bBox1[0] == bBox0[0] && bBox1[1] == bBox0[1] && w1 == w0 && w2 == w0 && w0.Contains("page=1") &&
+                        ProbeField(d4a, "sel") == idA && ProbeField(d4c, "sel") == idA && ProbeField(d4b, "sel") == idA && InkFitOk(d4a) && InkFitOk(d4c) && InkFitOk(d4b);
+                bool editOk = ProbeField(d0, "sel") == "" && InkCount(d0) == 4 && InkCount(d1) == 5 && idF != "" && ProbeField(d1, "sel") == "" && InkAllSingle(d1) && InkFitOk(d1) &&
+                              InkCount(d2) == 4 && !InkIds(d2).Contains(idF) && InkCount(d3) == 5 && InkIds(d3).Contains(idF) &&
+                              ProbeField(d4, "sel") == idA && InkCount(d5) == 4 && !InkIds(d5).Contains(idA) && InkIds(d5).Contains(idB) && InkCount(d6) == 5 && InkIds(d6).Contains(idA);
+                SelftestLog("TOOL ink edit → cleared '" + ProbeField(d0, "sel") + "' → drag from B's line n=" + InkCount(d1) + " sel='" + ProbeField(d1, "sel") + "' → undo n=" + InkCount(d2) +
+                    " → redo n=" + InkCount(d3) + " → A selected " + (ProbeField(d4, "sel") == idA) + " → delete n=" + InkCount(d5) + " → undo n=" + InkCount(d6) + (editOk ? "" : "  FAILED"));
+                SelftestLog("TOOL ink keys → arrow " + ProbeField(d4, "box_" + idA) + " → " + ProbeField(d4a, "box_" + idA) + " → ctrl+arrow " + ProbeField(d4c, "box_" + idA) + " → undo " + ProbeField(d4b, "box_" + idA) +
+                    " view " + w0 + " → " + w1 + " → " + w2 + " fit " + InkFit(d4c) + (keyOk ? "" : "  FAILED"));
+                if (!editOk || !keyOk) ok = false;
+
+                // (11) 고른 그림은 네모 안을 잡아 끌면 옮겨진다: D 를 고르고 네모 안 빈 곳을 (30, 20) 끈다 → D 만 그만큼 옮겨진다
+                //      (고른 것이 있든 없든 풀어 두려면 Esc: 고른 것이 없을 때 빈 곳을 누르면 점이 찍힌다)
+                await CdpKey(tab, "Escape", "Escape", 27, 0);
+                await CdpClick(tab, bx + 260, by);
+                string m0 = await tab.EvalTestAsync(InkStateJs());
+                // 끄는 동안 PDF.js 는 편집기의 자리만 바꾸고 선의 좌표는 놓을 때 바꾼다. 끄는 중에 선의 자리를 재어 두면(창 끝으로 끌어 화면이 굴러갈 때
+                // 마우스 아래를 다시 재던 것) 놓은 뒤에도 끌기 전 자리로 알게 된다 → (가) 누른 채 굴러가도 재지 않고, (나) 끄는 중에 쟀더라도 놓은 뒤에는 다시 잰다
+                await CdpMouse(tab, "mouseMoved", bx + 215, by + 22, false);
+                string dk0 = await tab.EvalTestAsync(InkJs("    window.__pkInk.list(1);\n    var e = ui.getEditor('" + idD + "');\n    post('key=' + (e && e.__pkGeom ? e.__pkGeom.key : '-'));"));
+                await CdpMouse(tab, "mousePressed", bx + 215, by + 22, true);
+                await CdpMouse(tab, "mouseMoved", bx + 230, by + 32, true);
+                await CdpMouse(tab, "mouseMoved", bx + 245, by + 42, true);
+                string dk1 = await tab.EvalTestAsync(InkJs("    var e = ui.getEditor('" + idD + @"');
+    document.getElementById('viewerContainer').dispatchEvent(new Event('scroll'));
+    await wait(250);
+    var key = e && e.__pkGeom ? e.__pkGeom.key : '-';
+    window.__pkInk.list(1);
+    post('key=' + key + ';xy=' + e.x + '/' + e.y + ';ob=' + Array.prototype.join.call(e._drawOutlines.box, ','));"));
+                await CdpMouse(tab, "mouseReleased", bx + 245, by + 42, true);
+                await Task.Delay(150);
+                string m1 = await tab.EvalTestAsync(InkStateJs());
+                string dk2 = await tab.EvalTestAsync(InkJs("    var e = ui.getEditor('" + idD + "');\n    post('xy=' + e.x + '/' + e.y + ';ob=' + Array.prototype.join.call(e._drawOutlines.box, ',') + ';key=' + (e.__pkGeom ? e.__pkGeom.key : '-'));"));
+                bool dragQuiet = ProbeField(dk0, "key").Length > 1 && ProbeField(dk1, "key") == ProbeField(dk0, "key");        // (가)
+                bool dragSame = ProbeField(dk1, "xy") != "" && ProbeField(dk1, "xy") == ProbeField(dk2, "xy");               // 놓을 때 자리 값이 한 자리도 안 바뀌었는가 (그때 옛 자리로 남던 것이다)
+                // (나) 선의 좌표와 함께 바뀌는 윤곽 상자가 놓을 때 바뀌었고, 재어 둔 것의 열쇠가 그 상자를 따라간다 (자리 값이 그대로여도 다시 재게 된다)
+                bool dragKey = ProbeField(dk1, "ob") != "" && ProbeField(dk2, "ob") != "" && ProbeField(dk1, "ob") != ProbeField(dk2, "ob") && ProbeField(dk2, "key").EndsWith("|" + ProbeField(dk2, "ob"));
+                int[] dBox0, dBox1, eBox0, eBox1;
+                bool moveOk = InkBox(m0, idD, out dBox0) & InkBox(m1, idD, out dBox1) & InkBox(m0, idE, out eBox0) & InkBox(m1, idE, out eBox1);
+                moveOk = moveOk && ProbeField(m0, "sel") == idD && InkCount(m1) == 5 && Math.Abs(dBox1[0] - dBox0[0] - 30) <= 3 && Math.Abs(dBox1[1] - dBox0[1] - 20) <= 3 &&
+                         eBox1[0] == eBox0[0] && eBox1[1] == eBox0[1] && InkFitOk(m1) && dragQuiet && dragKey;
+                // (12) 아무것도 고르지 않은 채 빈 곳을 누르면 PDF.js 대로 점이 찍힌다 (그것도 따로 된 그림 하나) → Ctrl+Z 로 지운다
+                await CdpClick(tab, bx + 60, by + 150);
+                string m2 = await tab.EvalTestAsync(InkStateJs());
+                await CdpClick(tab, bx + 60, by + 190);
+                string m3 = await tab.EvalTestAsync(InkStateJs());
+                await CdpKey(tab, "z", "KeyZ", 90, 2);
+                string m4 = await tab.EvalTestAsync(InkStateJs());
+                bool dotOk = InkCount(m0) == 5 && ProbeField(m2, "sel") == "" && InkCount(m2) == 5 && InkCount(m3) == 6 && InkAllSingle(m3) && ProbeField(m3, "sel") == "" && InkCount(m4) == 5;
+                SelftestLog("TOOL ink move → D " + ProbeField(m0, "box_" + idD) + " → " + ProbeField(m1, "box_" + idD) + " E " + ProbeField(m0, "box_" + idE) + " → " + ProbeField(m1, "box_" + idE) +
+                    " fit " + InkFit(m1) + " (measured while dragging " + !dragQuiet + ", re-measured after release " + dragKey + ", same place value " + dragSame + ") → dot n=" + InkCount(m2) + "/" + InkCount(m3) + "/" + InkCount(m4) + (moveOk && dotOk ? "" : "  FAILED"));
+                if (!moveOk || !dotOk) ok = false;
+
+                // (12-2) 선에서 끌기 시작해 첫 움직임에 바로 고른 그림의 네모 안으로 들어가도 획이 엉뚱한 데로 튀지 않는다.
+                //        D 의 네모 바로 왼쪽에 짧은 획 G 를 긋고, D 를 고른 뒤, G 의 끝에서 누른 채 한 번에 D 의 네모 안으로 옮긴다 → 새 획은 그 사이에만 있다
+                int[] gD;
+                int dOnX = 0, dOnY = 0;
+                bool hopOk = InkBox(m4, idD, out gD) && InkOn(m4, idD, out dOnX, out dOnY);
+                string g0 = "", g1 = "", g2 = "", g3 = "", idG = "", idG2 = "";
+                if (hopOk)
+                {
+                    int gy = gD[1] + 25;
+                    await CdpStroke(tab, gD[0] - 30, gy, gD[0] - 18, gy, gD[0] - 6, gy);
+                    g0 = await tab.EvalTestAsync(InkStateJs());
+                    idG = InkNew(m4, g0);
+                    await CdpClick(tab, dOnX, dOnY);
+                    g1 = await tab.EvalTestAsync(InkStateJs());
+                    await CdpMouse(tab, "mouseMoved", gD[0] - 8, gy, false);
+                    await CdpMouse(tab, "mousePressed", gD[0] - 8, gy, true);
+                    await CdpMouse(tab, "mouseMoved", gD[0] + 12, gy, true);
+                    await CdpMouse(tab, "mouseMoved", gD[0] + 30, gy, true);
+                    await CdpMouse(tab, "mouseReleased", gD[0] + 30, gy, true);
+                    await Task.Delay(150);
+                    g2 = await tab.EvalTestAsync(InkStateJs());
+                    idG2 = InkNew(g1, g2);
+                    await CdpKey(tab, "z", "KeyZ", 90, 2);
+                    await CdpKey(tab, "z", "KeyZ", 90, 2);
+                    g3 = await tab.EvalTestAsync(InkStateJs());
+                    int[] g2Box;
+                    hopOk = idG != "" && InkCount(g0) == 6 && ProbeField(g1, "sel") == idD && idG2 != "" && InkCount(g2) == 7 && ProbeField(g2, "sel") == "" && InkAllSingle(g2) && InkFitOk(g2) &&
+                            InkBox(g2, idG2, out g2Box) && g2Box[0] >= gD[0] - 20 && g2Box[2] <= gD[0] + 42 && g2Box[1] >= gy - 12 && g2Box[3] <= gy + 12 &&
+                            InkCount(g3) == 5 && !InkIds(g3).Contains(idG) && !InkIds(g3).Contains(idG2) && InkIds(g3).Contains(idD);
+                }
+                SelftestLog("TOOL ink hop → G n=" + InkCount(g0) + " → D selected " + (g1 != "" && ProbeField(g1, "sel") == idD) + " → stroke from G's end into D's frame n=" + InkCount(g2) +
+                    " box " + (idG2 == "" ? "-" : ProbeField(g2, "box_" + idG2)) + " (D " + ProbeField(m4, "box_" + idD) + ") → undo twice n=" + InkCount(g3) + (hopOk ? "" : "  FAILED"));
+                if (!hopOk) ok = false;
+
+                // (13) 저장하고 다시 열면: 그림마다 주석 하나(획 하나씩)로 들어가 있고, 그리기 도구에서 저장된 것도 하나씩 잡힌다
+                await FlattenSaveAndReload(tab);
+                string v0 = await tab.EvalTestAsync(InkJs(@"
+    var page = await app.pdfDocument.getPage(1), anns = (await page.getAnnotations()).filter(function (a) { return a.subtype === 'Ink'; });
+    post('ink=' + anns.length + ';lists=' + anns.map(function (a) { return a.inkLists.length; }).join(',') + ';dirty=' + !!window.__hostDirty);"));
+                string v1 = await tab.EvalTestAsync(InkJs(@"
+    app.eventBus.dispatch('switchannotationeditormode', { source: app, mode: 15 });
+    await until(function () { return ui.getMode() === 15 && window.__pkInk.list(1).length === 5; }, 8000);
+    await wait(600);
+    post(pickable() + ';' + ist());"));
+                string idS = ProbeField(v1, "pick");
+                int sx = 0, sy = 0;
+                bool savedOk = ProbeField(v0, "ink") == "5" && ProbeField(v0, "lists") == "1,1,1,1,1" && ProbeField(v0, "dirty") == "false" && InkFitOk(v1) &&
+                               InkCount(v1) == 5 && ProbeField(v1, "saved") == "5" && InkAllSingle(v1) && ProbeField(v1, "sel") == "" && idS != "" && TwoInts(ProbeField(v1, "pickAt"), out sx, out sy);
+                string v2 = "";
+                if (savedOk)
+                {
+                    await CdpClick(tab, sx, sy);
+                    v2 = await tab.EvalTestAsync(InkStateJs());
+                    savedOk = ProbeField(v2, "sel") == idS && InkCount(v2) == 5;
+                }
+                await tab.CaptureShotPublic("21_ink_reopened.png");
+                SelftestLog("TOOL ink saved → " + v0 + " → reopened n=" + InkCount(v1) + " saved=" + ProbeField(v1, "saved") + " strokes=" + ProbeField(v1, "strokes") +
+                    " → picked " + (v2 == "" ? "(skipped)" : ProbeField(v2, "sel")) + " fit " + InkFit(v1) + (savedOk ? "" : "  FAILED"));
+                if (!savedOk) ok = false;
+
+                // (13-2) 배율을 바꿔도 (137%) 선이 그려진 자리에서 잡힌다
+                string z0 = await tab.EvalTestAsync(InkJs(@"
+    ui.unselectAll();
+    app.pdfViewer.currentScaleValue = '1.37';
+    await wait(1200);
+    app.page = 1;
+    await until(function () { return drawn(5); }, 8000);
+    await wait(600);
+    post(pickable() + ';scale=' + app.pdfViewer.currentScale + ';' + ist());"));
+                string idZ = ProbeField(z0, "pick"), z1 = "";
+                int zx = 0, zy = 0;
+                bool zoomOk = idZ != "" && TwoInts(ProbeField(z0, "pickAt"), out zx, out zy) && InkCount(z0) == 5 && InkFitOk(z0);
+                if (zoomOk)
+                {
+                    await CdpClick(tab, zx, zy);
+                    z1 = await tab.EvalTestAsync(InkStateJs());
+                    zoomOk = ProbeField(z1, "sel") == idZ && InkCount(z1) == 5;
+                }
+                SelftestLog("TOOL ink zoomed → scale " + ProbeField(z0, "scale") + " fit " + InkFit(z0) + " → picked " + (idZ != "" && ProbeField(z1, "sel") == idZ) + " at " + ProbeField(z0, "pickAt") + (zoomOk ? "" : "  FAILED"));
+                if (!zoomOk) ok = false;
+
+                // (14) 화면을 90도 돌려도 (배율이 자동이라 함께 바뀐다) 그림이 제자리에 그려지고, 선을 눌러 고르고, 돌린 화면에서 그은 획도 그은 자리에서 잡힌다
+                string r0 = await tab.EvalTestAsync(InkJs(@"
+    ui.unselectAll();
+    app.pdfViewer.currentScaleValue = 'auto';
+    await wait(1200);
+    app.pdfViewer.pagesRotation = 90;
+    await wait(1500);
+    app.page = 1;
+    await until(function () { return drawn(5); }, 8000);
+    await wait(600);
+    var pv = app.pdfViewer.getPageView(0), r = pv.div.getBoundingClientRect(), box = document.getElementById('viewerContainer').getBoundingClientRect();
+    // 돌린 쪽에서 선이 지나가지 않는 가로 띠를 찾는다 (새 획을 그을 자리)
+    var x0 = Math.round(Math.max(r.left, box.left) + 60), spot = '';
+    for (var y = Math.round(Math.max(r.top, box.top) + 40); y < Math.min(r.bottom, box.bottom, innerHeight) - 40 && !spot; y += 10) {
+      var clear = true;
+      for (var x = x0 - 10; x <= x0 + 110 && clear; x += 5) clear = onLayer(x, y) && window.__pkInk.at(1, x, y) === '' && window.__pkInk.at(1, x, y - 8) === '' && window.__pkInk.at(1, x, y + 8) === '';
+      if (clear) spot = x0 + ',' + y;
+    }
+    post('spot=' + spot + ';' + pickable() + ';rot=' + app.pdfViewer.pagesRotation + ';' + ist());"));
+                int rx = 0, ry = 0, qx = 0, qy = 0;
+                string idP = ProbeField(r0, "pick");
+                await tab.CaptureShotPublic("22_ink_rot90.png");
+                bool rotOk = ProbeField(r0, "rot") == "90" && InkCount(r0) == 5 && InkFitOk(r0) && idP != "" && TwoInts(ProbeField(r0, "spot"), out rx, out ry) && TwoInts(ProbeField(r0, "pickAt"), out qx, out qy);
+                string r1 = "", r2 = "", r3 = "", r4 = "", idR = "", idR2 = "";
+                if (rotOk)
+                {
+                    await CdpClick(tab, qx, qy);
+                    r1 = await tab.EvalTestAsync(InkStateJs());
+                    await CdpStroke(tab, rx, ry, rx + 20, ry, rx + 40, ry);
+                    r2 = await tab.EvalTestAsync(InkStateJs());
+                    idR = InkNew(r1, r2);
+                    await CdpClick(tab, rx + 20, ry);
+                    r3 = await tab.EvalTestAsync(InkStateJs());
+                    // (R 을 고른 채 빈 곳에서 끌면 고른 것이 풀리고 둘째 획 R2 가 그어진다)
+                    await CdpStroke(tab, rx + 60, ry, rx + 80, ry, rx + 100, ry);
+                    r4 = await tab.EvalTestAsync(InkStateJs());
+                    idR2 = InkNew(r3, r4);
+                    rotOk = ProbeField(r1, "sel") == idP && InkCount(r2) == 6 && idR != "" && ProbeField(r2, "sel") == "" && InkFitOk(r2) && ProbeField(r3, "sel") == idR && InkCount(r3) == 6 &&
+                            InkCount(r4) == 7 && idR2 != "" && ProbeField(r4, "sel") == "" && InkAllSingle(r4) && InkFitOk(r4);
+                }
+                SelftestLog("TOOL ink rotated → " + ProbeField(r0, "spot") + " rot=" + ProbeField(r0, "rot") + " n=" + InkCount(r0) + " fit " + InkFit(r0) + " → picked " + (idP != "" && ProbeField(r1, "sel") == idP) + " (" + idP + " / '" + ProbeField(r1, "sel") + "') at " + ProbeField(r0, "pickAt") +
+                    " → drew n=" + InkCount(r2) + " sel='" + ProbeField(r2, "sel") + "' fit " + InkFit(r2) + " → picked the new one " + (idR != "" && ProbeField(r3, "sel") == idR) + " → second stroke n=" + InkCount(r4) + " sel='" + ProbeField(r4, "sel") + "'" + (rotOk ? "" : "  FAILED"));
+                if (!rotOk) ok = false;
+
+                // (14-2) 쪽이 화면에서 멀어져 버려졌다가(편집 층도 함께) 방향이 바뀐 뒤 다시 그려져도 그림이 제자리에, 제 모양으로 그려진다
+                string k0 = await tab.EvalTestAsync(InkJs(@"
+    ui.unselectAll();
+    app.pdfViewer.getPageView(0).destroy();
+    await wait(200);
+    var left = window.__pkInk.list(1).filter(function (e) { return e.svg; }).length;
+    app.pdfViewer.pagesRotation = 180;
+    await wait(1500);
+    app.page = 1;
+    app.pdfViewer.update();
+    await until(function () { return drawn(7); }, 8000);
+    await wait(600);
+    post('left=' + left + ';rot=' + app.pdfViewer.pagesRotation + ';' + ist());"));
+                await tab.CaptureShotPublic("23_ink_rot180.png");
+                bool rebuiltOk = ProbeField(k0, "left") == "0" && ProbeField(k0, "rot") == "180" && InkCount(k0) == 7 && InkAllSingle(k0) && InkFitOk(k0);
+                SelftestLog("TOOL ink rebuilt → drawn while the page was dropped " + ProbeField(k0, "left") + " → rot=" + ProbeField(k0, "rot") + " n=" + InkCount(k0) + " fit " + InkFit(k0) + (rebuiltOk ? "" : "  FAILED"));
+                if (!rebuiltOk) ok = false;
+
+                // (14-3) 쪽이 다시 그려졌다고 되돌리기 목록이 불어나지 않는다: 저장 뒤에 그은 것은 R, R2 둘뿐이므로
+                //        Ctrl+Z 세 번 → 둘만 빠지고(셋째는 할 일이 없다), Ctrl+Y 한 번 → 먼저 그은 R 이 돌아온다 (R2 가 돌아오면 목록에 같은 것이 두 번 들어 있었던 것이다).
+                //        방향을 한 번 더 돌린 뒤(270도) Ctrl+Y → R2 가 지금 방향에 맞게 그려진다
+                await CdpKey(tab, "z", "KeyZ", 90, 2);
+                await CdpKey(tab, "z", "KeyZ", 90, 2);
+                await CdpKey(tab, "z", "KeyZ", 90, 2);
+                string k1 = await tab.EvalTestAsync(InkStateJs());
+                await CdpKey(tab, "y", "KeyY", 89, 2);
+                string k2 = await tab.EvalTestAsync(InkStateJs());
+                string k3 = await tab.EvalTestAsync(InkJs(@"
+    app.pdfViewer.pagesRotation = 270;
+    await wait(1500);
+    app.page = 1;
+    await until(function () { return drawn(6); }, 8000);
+    await wait(600);
+    post('rot=' + app.pdfViewer.pagesRotation + ';' + ist());"));
+                await CdpKey(tab, "y", "KeyY", 89, 2);
+                string k4 = await tab.EvalTestAsync(InkJs("    await until(function () { return drawn(7); }, 4000);\n    await wait(400);\n    post(ist());"));
+                await tab.CaptureShotPublic("24_ink_rot270.png");
+                bool undoOk = idR != "" && idR2 != "" && InkCount(k1) == 5 && !InkIds(k1).Contains(idR) && !InkIds(k1).Contains(idR2) &&
+                              InkCount(k2) == 6 && InkIds(k2).Contains(idR) && !InkIds(k2).Contains(idR2) && InkFitOk(k2) &&
+                              ProbeField(k3, "rot") == "270" && InkCount(k3) == 6 && InkFitOk(k3) && InkCount(k4) == 7 && InkIds(k4).Contains(idR2) && InkAllSingle(k4) && InkFitOk(k4);
+                SelftestLog("TOOL ink undo list → three undos n=" + InkCount(k1) + " → redo n=" + InkCount(k2) + " first stroke back " + InkIds(k2).Contains(idR) + " second " + InkIds(k2).Contains(idR2) + " fit " + InkFit(k2) +
+                    " → rot=" + ProbeField(k3, "rot") + " fit " + InkFit(k3) + " → redo n=" + InkCount(k4) + " fit " + InkFit(k4) + (undoOk ? "" : "  FAILED"));
+                if (!undoOk) ok = false;
+
+                // (15) 글자 넣기 도구: 그림의 네모 안이라도 선이 아닌 곳을 누르면 글상자가 생기고(그림이 가로채지 않는다), 선을 누르면 그 그림이 골라진다.
+                //      형광펜 도구에서도 선을 누르면 골라진다
+                string t0 = await tab.EvalTestAsync(InkJs(@"
+    ui.unselectAll();
+    app.pdfViewer.pagesRotation = 0;
+    await wait(1500);
+    app.page = 1;
+    await until(function () { return drawn(7); }, 8000);
+    app.eventBus.dispatch('switchannotationeditormode', { source: app, mode: 3 });
+    await until(function () { return ui.getMode() === 3; }, 5000);
+    await wait(700);
+    // 네모가 가장 큰 그림(D)과, 그 네모 안에서 선이 지나가지 않는 점
+    var l = window.__pkInk.list(1), big = null, spot = '';
+    l.forEach(function (e) { var a = (e.box[2] - e.box[0]) * (e.box[3] - e.box[1]); if (!big || a > big.a) big = { a: a, e: e }; });
+    var b = big.e.box;
+    for (var y = b[1] + 14; y < b[3] - 14 && !spot; y += 6) for (var x = b[0] + 14; x < b[2] - 14 && !spot; x += 6) {
+      var free = onLayer(x, y);
+      for (var dx = -8; dx <= 8 && free; dx += 8) for (var dy = -8; dy <= 8 && free; dy += 8) free = window.__pkInk.at(1, x + dx, y + dy) === '';
+      if (free) spot = x + ',' + y;
+    }
+    post('big=' + big.e.id + ';spot=' + spot + ';' + ist());"));
+                string idBig = ProbeField(t0, "big");
+                int tx = 0, ty = 0, lx = 0, ly = 0;
+                bool textOk = ProbeField(t0, "mode") == "3" && InkCount(t0) == 7 && InkFitOk(t0) && TwoInts(ProbeField(t0, "spot"), out tx, out ty) && InkOn(t0, idBig, out lx, out ly);
+                string t1 = "", t2 = "", t3 = "", t4 = "", t5 = "";
+                if (textOk)
+                {
+                    await CdpClick(tab, tx, ty);
+                    t1 = await tab.EvalTestAsync(InkStateJs());
+                    await CdpKey(tab, "Escape", "Escape", 27, 0);
+                    t2 = await tab.EvalTestAsync(InkStateJs());
+                    await CdpClick(tab, lx, ly);
+                    t3 = await tab.EvalTestAsync(InkJs("    await until(function () { return ui.getMode() === 15; }, 4000);\n    await wait(400);\n    post(ist());"));
+                    t4 = await tab.EvalTestAsync(InkModeJs(9));
+                    await CdpClick(tab, lx, ly);
+                    t5 = await tab.EvalTestAsync(InkJs("    await until(function () { return ui.getMode() === 15; }, 4000);\n    await wait(400);\n    post(ist());"));
+                    textOk = ProbeField(t1, "free") == "1" && ProbeField(t1, "sel") == "" && ProbeField(t1, "mode") == "3" && ProbeField(t2, "free") == "0" &&
+                             ProbeField(t3, "sel") == idBig && ProbeField(t3, "mode") == "15" && ProbeField(t4, "mode") == "9" && ProbeField(t4, "sel") == "" &&
+                             ProbeField(t5, "sel") == idBig && ProbeField(t5, "mode") == "15" && InkCount(t5) == 7;
+                }
+                SelftestLog("TOOL ink other tools → " + ProbeField(t0, "spot") + " in " + idBig + " → text box free=" + ProbeField(t1, "free") + " sel='" + ProbeField(t1, "sel") + "' → Esc free=" + ProbeField(t2, "free") +
+                    " → line in text tool: sel=" + (ProbeField(t3, "sel") == idBig) + " mode=" + ProbeField(t3, "mode") + " → highlight tool mode=" + ProbeField(t4, "mode") +
+                    " → line: sel=" + (ProbeField(t5, "sel") == idBig) + " mode=" + ProbeField(t5, "mode") + (textOk ? "" : "  FAILED"));
+                if (!textOk) ok = false;
+                await tab.CaptureShotPublic("20_ink_done.png");
+                // (16) 어느 단계에서도 쪽 전체에 브라우저의 초점 테두리(검은 틀)가 보이지 않았다.
+                //      (글쇠를 누른 뒤 그림을 골랐다가 빈 곳을 눌러 풀면 초점이 쪽 크기의 편집 층으로 간다: m2 가 그 경우다)
+                var ringAt = new List<string>();
+                bool ringOk = ProbeField(m2, "act").Contains("annotationEditorLayer");
+                foreach (var kv in new[] { new[] { "s4", s4 }, new[] { "p1", p1 }, new[] { "p3", p3 }, new[] { "p7", p7 }, new[] { "d1", d1 }, new[] { "d2", d2 }, new[] { "d4", d4 }, new[] { "d4c", d4c }, new[] { "d5", d5 }, new[] { "d6", d6 },
+                                           new[] { "m0", m0 }, new[] { "m1", m1 }, new[] { "m2", m2 }, new[] { "m4", m4 }, new[] { "v1", v1 }, new[] { "v2", v2 }, new[] { "z0", z0 }, new[] { "z1", z1 }, new[] { "r0", r0 }, new[] { "r1", r1 },
+                                           new[] { "r3", r3 }, new[] { "r4", r4 }, new[] { "k0", k0 }, new[] { "k2", k2 }, new[] { "k4", k4 }, new[] { "g2", g2 }, new[] { "g3", g3 }, new[] { "t0", t0 }, new[] { "t3", t3 }, new[] { "t5", t5 } })
+                {
+                    if (kv[1] == "") continue;
+                    if (ProbeField(kv[1], "ring") != "0") { ringOk = false; ringAt.Add(kv[0] + ":" + ProbeField(kv[1], "act")); }
+                }
+                SelftestLog("TOOL ink focus ring → " + (ringAt.Count == 0 ? "none" : string.Join(" ", ringAt.ToArray())) + " (after keys + deselect the focus is on " + ProbeField(m2, "act") + ")" + (ringOk ? "" : "  FAILED"));
+                if (!ringOk) ok = false;
+                SelftestLog("TOOL ink " + (ok ? "OK" : "FAILED"));
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                SelftestLog("TOOL ink FAILED " + ex.Message);
+                return false;
+            }
+            finally { try { if (tab != null && docs.Contains(tab)) RemoveTab(tab); } catch { } }
+        }
+
         async Task<DocTab> FlattenTestTab(string source, string target)
         {
             File.Copy(source, target, true);
@@ -2264,6 +2846,7 @@ namespace PdfViewerApp
 
                 if (!await SelftestSignatureTool(source, dir)) ok = false;
                 if (!await SelftestEditTool(source, dir)) ok = false;
+                if (!await SelftestInkTool(source, dir)) ok = false;
                 if (!await SelftestFlattenExtra()) ok = false;
                 if (!await SelftestEditExtra()) ok = false;
             }
@@ -4527,6 +5110,9 @@ namespace PdfViewerApp
             lock (sync)
             {
                 if (task != null) return task;
+                // 이 프로그램은 대상 프레임워크 표시 없이 빌드되어 .NET 이 https 에 옛 규격(SSL 3.0·TLS 1.0)만 쓴다. 요즘 서버는(GitHub Pages 도) TLS 1.2 부터 받아서
+                // 1.2~1.4.0 판은 공지를 한 번도 받지 못했다 (log.txt 에 시작할 때마다 "notice: 이 요청을 보내는 동안 오류…"). TLS 1.2 로 정한다 (3072 = Tls12)
+                try { System.Net.ServicePointManager.SecurityProtocol = (System.Net.SecurityProtocolType)3072; } catch { }
                 if (selftestDir != null)
                 {
                     string local = Path.Combine(selftestDir, "notice.json");

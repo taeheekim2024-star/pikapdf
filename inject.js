@@ -652,6 +652,7 @@
       var origAdd = ui.addEditor;
       ui.addEditor = function (editor) {
         try {
+          inkHookClass(editor && editor.constructor);     // (보통은 편집 층이 만들어질 때 이미 걸려 있다)
           hookSignatureEditor(editor);
           if (sigDialogNext && isSignatureEditor(editor)) {
             sigDialogNext = false;
@@ -682,6 +683,430 @@
       };
     } catch (e) {}
   }
+
+  // ── 그리기: 획마다 따로 된 그림으로, 선을 눌러야 잡히게 ─────────────────────────────────
+  // PDF.js 는 그리기 도구를 쓰는 동안 그은 획을 모두 한 그림에 쌓는다 (도구를 바꾸거나 Esc 를 눌러야 그 그림이 끝난다).
+  // 그래서 여기저기 그린 것이 한 덩어리가 되어 하나씩 고르거나 옮기거나 지울 수 없고, 그 덩어리를 둘러싼 네모 안에는 새로 그릴 수도 없다.
+  // 여기서는
+  //   1) 획 하나를 그을 때마다 그것만으로 그림 하나를 끝낸다 (획 하나 = 그림 하나, Ctrl+Z 한 번 = 획 하나)
+  //   2) 그림은 둘러싼 네모가 아니라 선을 눌러야 잡히게 한다: 고르지 않은 그림은 마우스를 통과시키고(CSS), 선 위인지는 여기서 잰다
+  //        선을 누른다            → 그 그림을 고른다 (Ctrl·Shift 와 함께면 고른 것에 더하거나 뺀다)
+  //        선에서 끌기 시작한다   → 새 획을 긋는다 (그려 둔 선에 닿게 이어 그릴 수 있어야 한다)
+  //        고른 채 빈 곳을 누른다 → 고른 것만 풀린다 (점이 찍히지 않는다)
+  //      고른 그림은 PDF.js 가 하던 대로다: 네모 안 어디를 끌어도 옮겨지고, 귀퉁이로 크기를 바꾼다.
+  var INK_MODES = ".inkEditing,.freetextEditing,.stampEditing,.signatureEditing,.highlightEditing";   // 이 도구들에서 그림을 고를 수 있다
+  var INK_SLOP = 4;          // 이만큼(px)은 움직여야 끌기로 본다
+  var INK_TOL = 5;           // 선에서 이만큼(px) 떨어진 곳까지는 선을 누른 것으로 본다
+  var inkPend = null;        // 눌렀지만 고르기인지 끌기인지 아직 모르는 누름
+  var inkHot = null;         // { ed, layer }: 마우스가 선 위에 올라가 있는 그림 (테두리로 알려 준다)
+  var inkHooked = false;     // 획마다 끝내는 갈고리를 걸었는가
+  var inkInside = false;     // 마우스가 창 안에 있는가
+  var inkDown = false;       // 단추(손가락)가 눌려 있는가
+  function inkUi() { try { return app.pdfViewer._layerProperties.annotationEditorUIManager || null; } catch (e) { return null; } }
+  function isInkEditor(ed) { try { return !!ed && !!ed.constructor && ed.constructor._type === "ink"; } catch (e) { return false; } }
+  function inkAlive(ed) { try { return !!(ed && ed.div && ed.parent && ed._uiManager.getEditor(ed.id) === ed); } catch (e) { return false; } }
+  // 그리기 편집기의 틀(class)에 한 번: 획이 끝날 때마다 그리던 그림을 바로 끝낸다.
+  // (끝낼 때 "그만둠"으로 알리는 것은 버리라는 뜻이 아니다: PDF.js 는 그때도 그린 것을 그림으로 만들고, 다만 고르거나 초점을 옮기지 않는다.
+  //  방금 그은 획이 골라지면 그 네모가 다음 획을 막는다)
+  function inkHookClass(C) {
+    try {
+      if (!C || C._type !== "ink" || Object.prototype.hasOwnProperty.call(C, "__pkStroke")) return;
+      var endDraw = C._endDraw;
+      if (typeof endDraw !== "function") return;
+      C.__pkStroke = true;
+      C._endDraw = function () {
+        var r = endDraw.apply(this, arguments);
+        try { var layer = this._currentParent; if (layer) layer.endDrawingSession(true); }
+        catch (e) { post("log|ink: could not end the stroke: " + e); }
+        return r;
+      };
+      inkHooked = true;
+      // 화면에서 멀어져 버려졌던 쪽이 다시 그려지면 PDF.js 는 그 쪽의 그림들을 다시 붙이면서 "새로 그렸다"를 되돌리기 목록에 한 번씩 더 올린다.
+      // 획마다 그림이 하나라 목록이 그것들로 차서, Ctrl+Z 가 방금 한 일 대신 (화면 밖의) 예전 획을 지우게 된다 → 처음 붙을 때만 올리게 한다
+      // (Ctrl+Z·Ctrl+Y 로 되살릴 때는 PDF.js 가 되돌리기를 실행하는 중이라 원래도 올라가지 않는다.
+      //  지운 뒤 아래 알림 막대의 [실행 취소] 단추로 되살릴 때는 원래 한 번 더 올라가서, 이어서 누르는 Ctrl+Z 가 되살린 그림을 다시 지웠다(또 누르면 돌아왔다).
+      //  이제는 그때도 올라가지 않아 그 Ctrl+Z 한 번은 아무 일 없이 지나간다: PDF.js 에서 글상자·그림 도장을 그렇게 되살린 뒤와 같은 동작이다)
+      var onceAdded = C.prototype.onceAdded;
+      if (typeof onceAdded === "function") {
+        C.prototype.onceAdded = function () {
+          if (!this.__pkAdded) { this.__pkAdded = true; return onceAdded.apply(this, arguments); }
+          var layer = this.parent, own = !!layer && Object.prototype.hasOwnProperty.call(layer, "addUndoableEditor"), keep = own ? layer.addUndoableEditor : null;
+          if (layer) layer.addUndoableEditor = function () {};
+          try { return onceAdded.apply(this, arguments); }
+          finally { if (layer) { if (own) layer.addUndoableEditor = keep; else delete layer.addUndoableEditor; } }
+        };
+      }
+      // 지웠다 되살리거나(Ctrl+Z·Ctrl+Y) 쪽이 다시 그려질 때 PDF.js 는 그림을 예전에 보던 방향의 모양으로 다시 만든다 → 지금 보는 방향에 맞춘다
+      var rebuild = C.prototype.rebuild;
+      if (typeof rebuild === "function") {
+        C.prototype.rebuild = function () {
+          var r = rebuild.apply(this, arguments);
+          try { if (this.parent && this._drawId !== null) this.rotate(); } catch (e) {}
+          return r;
+        };
+      }
+    } catch (e) { post("log|ink hook failed: " + e); }
+  }
+  function inkSetup() {
+    try {
+      var sheet = null;
+      for (var i = 0; i < document.styleSheets.length && !sheet; i++) {
+        try { if (document.styleSheets[i].cssRules) sheet = document.styleSheets[i]; } catch (e) {}
+      }
+      // (PDF.js 는 보기 상태에서 두 번 누른 곳의 편집기를 찾을 때 잠깐 .getElements 를 붙여 모든 편집기가 마우스를 받게 한다: 그때는 건드리지 않는다)
+      var loose = ".annotationEditorLayer:is(" + INK_MODES + "):not(.getElements) .inkEditor:not(.selectedEditor)";
+      var hot = ".annotationEditorLayer .inkEditor.pkInkHot:not(.selectedEditor)";
+      [
+        loose + "{pointer-events:none}",
+        loose + " .annotationCommentButton{pointer-events:auto}",
+        hot + "{border:var(--hover-outline);outline:var(--hover-outline-around)}",
+        hot + "::before{content:'';position:absolute;inset:0;border:var(--focus-outline-around)}",
+        ".annotationEditorLayer.pkInkOver{cursor:pointer}",
+        // 고른 것을 풀면 PDF.js 가 초점을 쪽 크기의 편집 층으로 옮긴다. 그 전에 글쇠를 한 번이라도 눌렀으면(Ctrl+Z 따위)
+        // 브라우저가 거기에 초점 테두리를 그려서 쪽 전체에 검은 틀이 생긴다 → 그리지 않게 한다 (PDF.js 도 문서 칸에는 같은 규칙을 둔다)
+        ".annotationEditorLayer:focus-visible{outline:none}"
+      ].forEach(function (rule) { try { sheet.insertRule(rule, sheet.cssRules.length); } catch (e) { post("log|ink css: " + e); } });
+    } catch (e) { post("log|ink css failed: " + e); }
+    try {
+      // 편집 층이 만들어질 때마다 PDF.js 가 편집기 종류들을 여기에 알린다 → 첫 획을 긋기 전에 갈고리를 걸 수 있다
+      var proto = globalThis.pdfjsLib.AnnotationEditorUIManager.prototype, reg = proto.registerEditorTypes;
+      proto.registerEditorTypes = function (types) {
+        try { for (var i = 0; i < types.length; i++) inkHookClass(types[i]); } catch (e) {}
+        return reg.apply(this, arguments);
+      };
+    } catch (e) { post("log|ink setup failed: " + e); }
+  }
+  // 그림의 획들을 쪽 좌표(PDF)의 꺾은선으로 (그림에 붙여 두었다가, 옮기거나 크기·굵기가 바뀌면 다시 만든다)
+  function inkGeom(ed) {
+    try {
+      var w = 1, ob = null;
+      try { w = +ed._drawingOptions["stroke-width"] || 1; } catch (e) {}
+      // 끄는 동안에는 편집기의 자리(x, y)만 바뀌고 선의 좌표는 놓을 때 바뀐다 → 선과 같은 때에 바뀌는 윤곽의 상자도 열쇠에 넣는다
+      // (자리만 보면, 끄는 중에 잰 옛 선이 놓은 뒤의 자리 열쇠로 남아 옮긴 그림이 옛 자리에서 잡힌다)
+      try { ob = ed._drawOutlines.box; } catch (e) {}
+      var key = [ed.x, ed.y, ed.width, ed.height, ed.rotation, ed.pageIndex, w].join(",") + "|" + (ob ? Array.prototype.join.call(ob, ",") : "");
+      var g = ed.__pkGeom;
+      if (g && g.key === key) return g;
+      var lines = ed.serializeDraw(true).lines, polys = [], box = [Infinity, Infinity, -Infinity, -Infinity];
+      for (var i = 0; i < lines.length; i++) {
+        // 한 획: [ㆍ,ㆍ,ㆍ,ㆍ, 첫 점] 뒤에 마디마다 [조절점 둘, 끝점]. 조절점이 비어 있으면(NaN) 곧은 마디다
+        var L = lines[i], n = L.length, q = [], px = L[4], py = L[5];
+        if (n < 6 || px !== px || py !== py) continue;
+        q.push(px, py);
+        for (var j = 6; j + 5 < n; j += 6) {
+          var x = L[j + 4], y = L[j + 5];
+          if (x !== x || y !== y) continue;
+          if (L[j] === L[j] && L[j + 2] === L[j + 2]) {
+            for (var k = 1; k < 8; k++) {          // 굽은 마디는 여덟 토막으로 편다
+              var t = k / 8, u = 1 - t, c0 = u * u * u, c1 = 3 * u * u * t, c2 = 3 * u * t * t, c3 = t * t * t;
+              q.push(c0 * px + c1 * L[j] + c2 * L[j + 2] + c3 * x, c0 * py + c1 * L[j + 1] + c2 * L[j + 3] + c3 * y);
+            }
+          }
+          q.push(x, y);
+          px = x; py = y;
+        }
+        for (var m = 0; m < q.length; m += 2) {
+          if (q[m] < box[0]) box[0] = q[m];
+          if (q[m] > box[2]) box[2] = q[m];
+          if (q[m + 1] < box[1]) box[1] = q[m + 1];
+          if (q[m + 1] > box[3]) box[3] = q[m + 1];
+        }
+        polys.push(q);
+      }
+      g = { key: key, polys: polys, box: box, half: w / 2 };
+      ed.__pkGeom = g;
+      return g;
+    } catch (e) { return null; }
+  }
+  // 점 (px, py) 에서 그림의 선(가운데 줄)까지의 거리. max 보다 멀리 떨어진 것이 뻔하면 재지 않는다
+  function inkDist(g, px, py, max) {
+    var b = g.box;
+    if (px < b[0] - max || px > b[2] + max || py < b[1] - max || py > b[3] + max) return Infinity;
+    var best = Infinity;
+    for (var i = 0; i < g.polys.length; i++) {
+      var q = g.polys[i], n = q.length, d;
+      if (n === 2) { d = Math.hypot(px - q[0], py - q[1]); if (d < best) best = d; continue; }     // 점 하나
+      for (var j = 0; j + 3 < n; j += 2) {
+        var ax = q[j], ay = q[j + 1], dx = q[j + 2] - ax, dy = q[j + 3] - ay, len = dx * dx + dy * dy;
+        var t = len > 0 ? ((px - ax) * dx + (py - ay) * dy) / len : 0;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        d = Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+        if (d < best) best = d;
+      }
+    }
+    return best;
+  }
+  // 창 좌표 ↔ 쪽 좌표(PDF) 를 잇는 틀.
+  // 쪽의 상자는 화면 픽셀에 맞추느라 계산한 크기(viewport)보다 몇 px 작게 놓이고(화면 배율 175% 에서 4 px 까지), 그린 선은 그 실제 상자에 비례해 놓인다.
+  // 그래서 상자 안에서의 비율로 따져야 선이 보이는 자리와 맞는다 (계산한 크기로 따지면 쪽의 오른쪽·아래쪽으로 갈수록 몇 px 씩 어긋난다)
+  function inkFrame(c) {
+    try {
+      var vp = c.pv.viewport, r = c.layer && c.layer.div ? c.layer.div.getBoundingClientRect() : null;
+      if (!r || !(r.width > 0 && r.height > 0)) {
+        var cw = c.pv.div.querySelector(".canvasWrapper");
+        r = cw ? cw.getBoundingClientRect() : null;
+      }
+      if (!r || !(r.width > 0 && r.height > 0) || !(vp.width > 0 && vp.height > 0)) return null;
+      var a = vp.convertToViewportPoint(0, 0), b = vp.convertToViewportPoint(1, 0), sx = vp.width / r.width, sy = vp.height / r.height;
+      return { vp: vp, left: r.left, top: r.top, sx: sx, sy: sy,
+        unit: (Math.hypot(b[0] - a[0], b[1] - a[1]) || 1) * 2 / (sx + sy) };      // 쪽 좌표 1 이 화면에서 몇 px 인가
+    } catch (e) { return null; }
+  }
+  function inkToPdf(f, x, y) { return f.vp.convertToPdfPoint((x - f.left) * f.sx, (y - f.top) * f.sy); }
+  function inkToClient(f, px, py) { var v = f.vp.convertToViewportPoint(px, py); return [f.left + v[0] / f.sx, f.top + v[1] / f.sy]; }
+  // 창 좌표 (x, y) 에 선이 지나가는 그림: selected 가 참이면 고른 것들에서, 거짓이면 고르지 않은 것들에서 찾는다.
+  // 여럿이면 선에 가장 가까운 것, 같으면 나중에 그린 것
+  function inkHit(c, x, y, selected) {
+    var pv = c.pv, f = inkFrame(c);
+    if (!f) return null;
+    var p = inkToPdf(f, x, y), tol = INK_TOL / f.unit, best = null, bestD = Infinity;
+    for (var it = c.ui.getEditors(pv.id - 1), s = it.next(); !s.done; s = it.next()) {
+      var ed = s.value;
+      if (!isInkEditor(ed) || !!ed.isSelected !== selected || !ed.div || !ed.isAttachedToDOM || ed.div.classList.contains("hidden")) continue;
+      var g = inkGeom(ed);
+      if (!g) continue;
+      var d = inkDist(g, p[0], p[1], g.half + tol) - g.half;
+      if (d <= tol && d <= bestD) { best = ed; bestD = d; }
+    }
+    return best;
+  }
+  // 누른(또는 마우스가 올라간) 곳이 그림을 고를 수 있는 자리인가.
+  // 그렇다면 { ui, pv, layer, ink(그리기 도구인가), inSel(고른 그림의 네모 안인가) }, 아니면 null (PDF.js 가 하던 대로 둔다)
+  function inkWhere(t) {
+    try {
+      var ui = inkUi();
+      if (!ui || !t || !t.closest) return null;
+      var pg = t.closest("#viewer .page");
+      if (!pg) return null;
+      var n = parseInt(pg.getAttribute("data-page-number"), 10);
+      var pv = n > 0 ? app.pdfViewer.getPageView(n - 1) : null, layer = pv ? ui.getLayer(n - 1) : null;
+      if (!pv || !pv.viewport || !pv.div || !layer || !layer.div || !layer.div.matches(INK_MODES)) return null;
+      var c = { ui: ui, pv: pv, layer: layer, ink: layer.div.classList.contains("inkEditing"), inSel: false };
+      if (t === layer.div) return c;
+      if (layer.div.contains(t)) {
+        // 편집 층 안의 다른 것: 고른 그림의 네모 안(크기 손잡이·도구 줄은 빼고)만 본다. 글상자·그림 도장 같은 다른 편집기는 그대로 둔다
+        var sel = t.closest(".selectedEditor");
+        if (!sel || !sel.classList.contains("inkEditor") || t.closest(".resizer,.editToolbar,button,input,select,textarea")) return null;
+        c.inSel = true;
+        return c;
+      }
+      // 형광펜 도구에서는 편집 층이 마우스를 받지 않아, 그 밑의 글자 층이나 쪽 그림을 누른 것으로 온다
+      if (!layer.div.classList.contains("disabled") || t.closest("button,input,select,textarea,.editToolbar")) return null;
+      return c;
+    } catch (e) { return null; }
+  }
+  function inkSelected() {    // 지금 고른 편집기들
+    var out = [], ui = inkUi();
+    try {
+      var divs = document.querySelectorAll("#viewer .annotationEditorLayer .selectedEditor");
+      for (var i = 0; i < divs.length; i++) { var ed = ui.getEditor(divs[i].id); if (ed) out.push(ed); }
+    } catch (e) {}
+    return out;
+  }
+  function inkHotSet(ed, layer) {
+    var old = inkHot;
+    if ((old ? old.ed : null) === (ed || null)) return;
+    if (old) {
+      try { old.ed.div.classList.remove("pkInkHot"); } catch (e) {}
+      try { old.layer.div.classList.remove("pkInkOver"); } catch (e) {}
+    }
+    inkHot = ed ? { ed: ed, layer: layer } : null;
+    if (ed) {
+      try { ed.div.classList.add("pkInkHot"); } catch (e) {}
+      try { layer.div.classList.add("pkInkOver"); } catch (e) {}
+    }
+  }
+  // 마우스가 선 위에 있으면 그 그림에 테두리를 보인다 (누르면 이것이 골라진다는 표시). 한 화면에 한 번만 잰다
+  var inkHoverAt = null, inkHoverBusy = false;
+  function inkHoverAsk(x, y) {
+    inkHoverAt = typeof x === "number" ? { x: x, y: y } : null;
+    if (inkHoverBusy) return;
+    inkHoverBusy = true;
+    requestAnimationFrame(function () {
+      inkHoverBusy = false;
+      var h = inkHoverAt, hot = null, c = null;
+      try {
+        if (h && app && !placing && !editMode && !inkPend) {
+          c = inkWhere(document.elementFromPoint(h.x, h.y));
+          if (c && !(c.inSel && inkHit(c, h.x, h.y, true))) hot = inkHit(c, h.x, h.y, false);
+        }
+      } catch (e) {}
+      inkHotSet(hot, c && c.layer);
+    });
+  }
+  // 초점을 그림에 준다 (화살표 글쇠로 옮기고 Delete 로 지울 수 있게).
+  // PDF.js 는 누르지 않았는데 초점이 오면 "글쇠로 옮겨 왔다 → 이것만 고른다"로 읽으므로, 그 처리는 잠깐 막는다 (여럿을 골라 둔 것이 풀리지 않게)
+  function inkFocus(ed) {
+    try {
+      var keep = ed._focusEventsAllowed;
+      ed._focusEventsAllowed = false;
+      try { ed.div.focus({ preventScroll: true }); } finally { ed._focusEventsAllowed = keep; }
+    } catch (e) {}
+  }
+  function inkPick(p) {       // 선을 눌렀다 뗐다: 그 그림을 고른다
+    var ed = p.ed;
+    if (!inkAlive(ed)) return;
+    if (p.mods) p.layer.toggleSelected(ed); else p.layer.setSelected(ed);
+    if (ed.isSelected) inkFocus(ed);
+    else { try { p.layer.div.focus({ preventScroll: true }); } catch (e) {} }
+  }
+  function inkClear(p) {      // 고른 채 빈 곳을 눌렀다 뗐다: 고른 것을 푼다 (Ctrl·Shift 를 누른 채면 그대로 둔다)
+    if (!p.mods) p.ui.unselectAll();
+    try { p.layer.div.focus({ preventScroll: true }); } catch (e) {}
+  }
+  // 고른 그림의 네모 안에서 다른 그림의 선을 눌렀다 뗐다. PDF.js 는 이 누름을 "고른 그림을 눌렀다"로 이미 처리했다
+  // (그냥 누름 → 그 그림만 고른다, Ctrl·Shift → 그 그림을 뺀다) → 누른 선의 그림으로 바로잡는다
+  function inkSwitch(p) {
+    var ed = p.ed;
+    if (!inkAlive(ed)) return;
+    if (p.mods) {
+      p.sel.forEach(function (s) { if (inkAlive(s) && !s.isSelected) p.layer.toggleSelected(s); });
+      if (!ed.isSelected) p.layer.toggleSelected(ed);
+    } else {
+      p.layer.setSelected(ed);
+    }
+    inkFocus(ed);
+  }
+  window.addEventListener("pointerdown", function (e) {
+    inkPend = null;
+    inkDown = true;
+    if (e.button !== 0 || e.isPrimary === false || placing || editMode || !app) return;     // (둘째 손가락은 PDF.js 에 맡긴다: 두 손가락 확대)
+    var c = inkWhere(e.target);
+    if (!c) return;
+    inkHotSet(null);
+    var hit = null, kind = "";
+    if (c.inSel) {
+      // 끌면 고른 그림이 옮겨진다 (PDF.js 에 맡긴다). 고른 그림의 선이 아닌 다른 그림의 선을 눌렀다 떼면 그쪽을 고른다
+      if (!inkHit(c, e.clientX, e.clientY, true)) hit = inkHit(c, e.clientX, e.clientY, false);
+      if (hit) kind = "switch";
+    } else {
+      hit = inkHit(c, e.clientX, e.clientY, false);
+      if (hit) kind = "pick";
+      // (고른 것이 화면에 있을 때만: 멀리 굴려 와서 그 쪽이 버려졌으면 고른 것이 보이지 않으니, 누름은 평소대로 그리는 데 쓴다)
+      else if (c.ink && inkSelected().length) kind = "clear";
+    }
+    if (!kind) return;        // 그릴 자리다 (또는 다른 도구의 빈 곳): PDF.js 가 하던 대로
+    inkPend = {
+      kind: kind, ui: c.ui, layer: c.layer, ink: c.ink, ed: hit, mods: !!(e.ctrlKey || e.shiftKey || e.metaKey),
+      id: e.pointerId, type: e.pointerType, x: e.clientX, y: e.clientY, moved: false, sel: kind === "switch" ? inkSelected() : null,
+      // 끌기로 판명되면 이 누름으로 획을 시작한다 (PDF.js 가 누름에서 읽는 값들)
+      down: { target: c.layer.div, offsetX: e.offsetX, offsetY: e.offsetY, clientX: e.clientX, clientY: e.clientY, pointerId: e.pointerId,
+        pointerType: e.pointerType, button: 0, buttons: 1, isPrimary: e.isPrimary, timeStamp: e.timeStamp,
+        preventDefault: function () {}, stopPropagation: function () {} }
+    };
+    if (kind === "switch") return;
+    // 이 누름은 여기서 맡는다: 편집 층이 바로 획을 시작하지(글상자를 만들지) 않게, 글자가 선택되지 않게
+    e.preventDefault(); e.stopPropagation();
+  }, true);
+  window.addEventListener("pointermove", function (e) {
+    inkInside = true;
+    inkDown = !!e.buttons;
+    var p = inkPend;
+    if (!p) { if (e.buttons) inkHoverAsk(); else inkHoverAsk(e.clientX, e.clientY); return; }
+    if (e.pointerId !== p.id) return;
+    if (e.pointerType === "mouse" && !(e.buttons & 1)) { inkPend = null; return; }     // 단추를 뗀 것을 놓쳤다 (창 밖에서 뗐다)
+    if (Math.hypot(e.clientX - p.x, e.clientY - p.y) <= INK_SLOP) return;
+    p.moved = true;
+    if (!p.ink || p.kind === "switch") return;
+    // 그리기 도구에서 끌기 시작했다: 눌렀던 자리에서 새 획을 긋는다 (고른 것은 PDF.js 가 풀어 준다)
+    inkPend = null;
+    try { if (p.layer.div) p.layer.startDrawingSession(p.down); } catch (x) { post("log|ink: could not start the stroke: " + x); }
+    // 이 움직임이 편집 층이 아닌 것(고른 그림의 네모, 글상자…) 위에서 일어났으면 PDF.js 의 획 긋기에는 넘기지 않는다:
+    // 거기서는 마우스 자리를 그 요소 기준으로 읽어, 획에 엉뚱한 점이 하나 끼어든다 (다음 움직임부터는 편집 층이 직접 받는다)
+    if (e.target !== p.layer.div) e.stopPropagation();
+  }, true);
+  window.addEventListener("pointerup", function (e) {
+    inkDown = false;
+    var p = inkPend;
+    if (!p || e.pointerId !== p.id) return;
+    inkPend = null;
+    if (p.kind === "switch") {
+      if (!p.moved) setTimeout(function () { try { inkSwitch(p); } catch (x) { post("log|ink switch failed: " + x); } }, 0);   // PDF.js 가 제 처리를 마친 뒤에
+      return;
+    }
+    e.stopPropagation();
+    try {
+      if (p.kind === "clear") { if (!p.moved) inkClear(p); }
+      else if (!p.moved || !p.ink) inkPick(p);      // (다른 도구에서는 PDF.js 처럼 조금 끌었다 떼어도 고른다)
+    } catch (x) { post("log|ink pick failed: " + x); }
+    inkHoverAsk(e.clientX, e.clientY);
+  }, true);
+  window.addEventListener("pointercancel", function () { inkPend = null; inkDown = false; }, true);
+  window.addEventListener("blur", function () { inkPend = null; inkDown = false; inkInside = false; inkHoverAsk(); });
+  window.addEventListener("mouseout", function (e) { if (!e.relatedTarget) { inkInside = false; inkHoverAsk(); } }, true);
+  document.addEventListener("scroll", function () {       // 굴려서 쪽이 움직이면 마우스 아래가 달라진다 (누른 채 끄는 중에는 재지 않는다)
+    if (inkInside && lastPointer && !inkDown) inkHoverAsk(lastPointer.x, lastPointer.y);
+  }, true);
+  function inkReset() { inkPend = null; inkHoverAsk(); }
+  // PDF.js 는 보는 방향을 돌린 뒤에 그림을 엉뚱한 자리나 모양으로 그릴 때가 있다 (편집기의 네모는 제자리에 있어, 보이는 선과 잡히는 자리가 어긋난다):
+  //   1) 방향을 돌리면서 배율도 바뀔 때(배율이 자동·쪽 맞춤일 때): 그림을 돌려 놓은 직후에, 배율 처리가 아직 예전 방향을 보고 그림의 자리를 다시 정한다
+  //   2) 화면에서 멀어져 버려졌던 쪽이 방향이 바뀐 뒤 다시 그려질 때: 그림을 예전 방향으로 돌린 모양 그대로 다시 만든다
+  // 그래서 방향이 바뀐 뒤와 쪽의 편집 층이 다시 그려진 뒤에, 그림에게 지금 방향으로 한 번 더 맞추게 한다 (몇 번을 해도 결과는 같다).
+  // pageNumber 가 0 이면 화면에 있는 모든 쪽
+  function inkRotateFix(pageNumber) {
+    try {
+      var ui = inkUi();
+      if (!ui) return;
+      var divs = document.querySelectorAll("#viewer .page" + (pageNumber ? "[data-page-number='" + pageNumber + "']" : "") + " .annotationEditorLayer .inkEditor");
+      for (var i = 0; i < divs.length; i++) {
+        var ed = ui.getEditor(divs[i].id);
+        if (isInkEditor(ed) && ed.parent && typeof ed.rotate === "function") ed.rotate();
+      }
+    } catch (e) { post("log|ink: could not realign the drawings: " + e); }
+  }
+  // 시험이 쓰는 창구: 그 쪽의 그림들 (획 수, 골랐는지, 선 위의 한 점과 네모의 한가운데를 창 좌표로)
+  window.__pkInk = {
+    hooked: function () { return inkHooked; },
+    pend: function () { return inkPend ? inkPend.kind : ""; },
+    hot: function () { return inkHot ? inkHot.ed.id : ""; },
+    at: function (pageNumber, x, y) {       // 창 좌표 (x, y) 에 선이 지나가는 그림 (없으면 빈 글)
+      var ui = inkUi(), c = { ui: ui, pv: app.pdfViewer.getPageView(pageNumber - 1), layer: ui.getLayer(pageNumber - 1) }, h = inkHit(c, x, y, false) || inkHit(c, x, y, true);
+      return h ? h.id : "";
+    },
+    list: function (pageNumber) {
+      var out = [], ui = inkUi(), pv = app.pdfViewer.getPageView(pageNumber - 1), f = inkFrame({ pv: pv, layer: ui.getLayer(pageNumber - 1) });
+      for (var it = ui.getEditors(pageNumber - 1), s = it.next(); !s.done; s = it.next()) {
+        var ed = s.value;
+        if (!isInkEditor(ed) || !ed.div) continue;
+        var g = inkGeom(ed), q = g && g.polys[0], b = ed.div.getBoundingClientRect(), on = null, geo = null, svg = null;
+        if (q && f) {
+          var m = (q.length >> 2) << 1, v = inkToClient(f, q[m], q[m + 1]);
+          on = [Math.round(v[0]), Math.round(v[1])];
+          // 여기서 잰 선의 범위(geo)와 화면에 실제로 그려진 선의 범위(svg): 둘이 맞아야 선을 누른 것을 바르게 안다
+          geo = [Infinity, Infinity, -Infinity, -Infinity];
+          for (var i = 0; i < g.polys.length; i++) for (var j = 0; j < g.polys[i].length; j += 2) {
+            var w = inkToClient(f, g.polys[i][j], g.polys[i][j + 1]);
+            geo[0] = Math.min(geo[0], w[0]); geo[1] = Math.min(geo[1], w[1]); geo[2] = Math.max(geo[2], w[0]); geo[3] = Math.max(geo[3], w[1]);
+          }
+          try {
+            var u = document.getElementById("path_" + ed._drawId).ownerSVGElement.querySelector("use").getBoundingClientRect();
+            svg = [u.left, u.top, u.right, u.bottom];
+          } catch (e) {}
+        }
+        out.push({ id: ed.id, strokes: g ? g.polys.length : -1, selected: !!ed.isSelected, saved: !!ed.annotationElementId, on: on, geo: geo, svg: svg,
+          mid: [Math.round(b.left + b.width / 2), Math.round(b.top + b.height / 2)], box: [Math.round(b.left), Math.round(b.top), Math.round(b.right), Math.round(b.bottom)] });
+      }
+      return out;
+    }
+  };
+
+  // ── 고른 주석을 화살표 글쇠로 옮길 때 쪽이 넘어가지 않게 ─────────────────────────────────
+  // PDF.js 는 화살표 글쇠를 두 군데서 받는다. 뷰어는 쪽을 넘기고(가로 굴림 막대가 없을 때의 ←→, 쪽 맞춤일 때의 ↑↓, Ctrl+↑↓ 는 첫 쪽·끝 쪽),
+  // 편집기 관리자는 고른 주석(그림·글상자·서명…)을 조금 옮긴 뒤 그것이 보이게 화면을 굴린다.
+  // 그래서 그림을 골라 → 를 누르면 화면이 다음 쪽으로 갔다가, 옮겨진 그림을 창 맨 위에 붙여 놓고 돌아온다.
+  // 주석이 옮겨질 상황이면(편집기 관리자가 따지는 조건 그대로) 그 글쇠는 편집기 관리자에게만 준다.
+  // (이 듣개는 PDF.js 의 것들보다 먼저 걸려서 창 단계에서 먼저 불린다. 크기 손잡이처럼 글쇠를 직접 받는 것들은 그보다 앞서 이미 받아 갔다)
+  window.addEventListener("keydown", function (e) {
+    try {
+      if (!app || e.altKey || e.shiftKey || e.metaKey || !/^Arrow(Left|Right|Up|Down)$/.test(e.key)) return;
+      var ui = inkUi(), a = document.activeElement;
+      if (!ui || ui.getMode() === 0 || ui.isEditorHandlingKeyboard || !ui.hasSomethingToControl()) return;       // (0 = 편집 도구를 쓰지 않는 중)
+      if (!a || a.tagName === "BUTTON" || !app.pdfViewer.container.contains(a)) return;
+      e.stopImmediatePropagation();
+      try { if (app.editorUndoBar && app.editorUndoBar.isOpen) app.editorUndoBar.hide(); } catch (x) {}        // (뷰어가 글쇠마다 하던 일)
+      ui.keydown(e);
+    } catch (x) { post("log|arrow keys: " + x); }
+  });
 
   // PDF.js가 띄우는 브라우저의 "변경 사항이 저장되지 않았습니다" 경고창 막기 (저장 여부는 탭을 닫을 때 프로그램이 직접 묻는다)
   window.addEventListener("beforeunload", function (e) { e.stopImmediatePropagation(); }, true);
@@ -1848,6 +2273,11 @@
     a.eventBus.on("annotationeditormodechanged", function (evt) { if (placing && (!evt || evt.mode !== sigMode())) placingCancel(); });
     ["scalechanging", "rotationchanging"].forEach(function (ev) { a.eventBus.on(ev, function () { if (placing) ghostDrop(); }); });
     ["pagesedited", "pagesdestroy", "documentloaded"].forEach(function (ev) { a.eventBus.on(ev, function () { placingCancel(); }); });
+    // 그리기: 획마다 따로 된 그림으로 (도구를 바꾸거나 문서·쪽 구성이 바뀌면 기다리던 누름과 테두리 표시는 거둔다)
+    inkSetup();
+    ["annotationeditormodechanged", "pagesedited", "pagesdestroy", "documentloaded"].forEach(function (ev) { a.eventBus.on(ev, inkReset); });
+    a.eventBus.on("rotationchanging", function () { inkReset(); inkRotateFix(0); });
+    a.eventBus.on("annotationeditorlayerrendered", function (evt) { if (evt && evt.pageNumber > 0) inkRotateFix(evt.pageNumber); });
     // 글자 고치기·가리고 쓰기: 도구 줄 단추, 쪽이 다시 그려질 때마다 편집 층, 다른 도구로 바꾸면 끝내기
     editAddButtons();
     try {
