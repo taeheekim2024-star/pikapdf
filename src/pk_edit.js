@@ -1,4 +1,4 @@
-/* PDFVIEWER-PATCH v3: 글자 고치기·가리고 쓰기.
+/* PDFVIEWER-PATCH v4: 글자 고치기·가리고 쓰기.
    쪽 내용(content stream)을 읽어 글자 하나하나의 자리를 알아낸다. 고칠 글자는 원래 자리에서 빼되 그 자리만큼 건너뛰게 해서
    뒤따르는 내용의 자리는 그대로 두고, 새 글자는 쪽 내용 끝에 같은 글꼴·크기·색으로 그려 넣는다.
    원래 글꼴에 없는 글자는 호스트가 잘라 준 글꼴 조각(TrueType)을 문서에 넣어 그린다.
@@ -6,6 +6,22 @@
 let pkEditLast = null;
 const pkEditedPages = new Set(); // 이번 저장에서 쪽 내용을 새로 쓴 쪽 (우리가 쓴 내용은 q/Q 짝이 맞는다)
 const PK_EDIT_MARK = "q %PkEdit\n";
+// 서명을 넣어 저장하면서 쪽 전체를 그림으로 바꾼 쪽의 표시 (박아 넣기가 쪽 내용 맨 앞에 써 둔다).
+// 그런 쪽은 보이는 것이 그림이고 원래 글자는 보이지 않게 남아 있을 뿐이라, 글자를 고쳐도 화면이 바뀌지 않는다 → 고치지 않는다.
+const PK_RASTER_MARK = [0x25, 0x50, 0x6b, 0x52, 0x61, 0x73, 0x74, 0x65, 0x72]; // "%PkRaster"
+function pkIsRasterPage(bytes) {
+  const last = bytes.length - PK_RASTER_MARK.length;
+  for (let i = bytes.indexOf(PK_RASTER_MARK[0]); i >= 0 && i <= last; i = bytes.indexOf(PK_RASTER_MARK[0], i + 1)) {
+    let j = 1;
+    while (j < PK_RASTER_MARK.length && bytes[i + j] === PK_RASTER_MARK[j]) {
+      j++;
+    }
+    if (j === PK_RASTER_MARK.length) {
+      return true;
+    }
+  }
+  return false;
+}
 const PK_WS = new Uint8Array(256);
 for (const c of [0, 9, 10, 12, 13, 32]) {
   PK_WS[c] = 1;
@@ -1718,7 +1734,7 @@ async function pkAnalyze(ctx, state) {
     resources: state.resources,
     task: ctx.task
   });
-  const problem = pkPageProblem(model);
+  const problem = pkIsRasterPage(state.bytes) ? "raster" : pkPageProblem(model);
   return {
     ops,
     model,

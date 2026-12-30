@@ -60,6 +60,11 @@
   var structSaveNext = false; // 다음 저장은 "쪽을 지우거나 순서를 바꾼 것의 저장" (끝나면 다시 불러옴)
   var saveDepth = 0;         // PDF.js의 저장 함수(downloadOrSave·save·download)나 박아 넣기 저장이 도는 중
   var savePosting = 0;       // 저장할 데이터를 호스트에 넘기는 중 (파일에 다 쓸 때까지)
+  var saveRunning = 0;       // 열려 있는 문서의 저장 처리(SaveDocument)나 쪽 뽑기(ExtractPages)가 도는 중 — 서명한 쪽을 그림으로 바꿀 때는 저장 처리가 두 번 돈다
+  var annLate = false;       // 저장이 주석을 읽어 간 뒤에 주석이 또 바뀌었다 → 그것은 이번 저장에 들어 있지 않으므로, 저장이 끝나도 "수정됨"으로 남긴다
+  var chainSync = 0;         // 감싼 저장 함수(downloadOrSave·save·download·onSavePages)가 PDF.js 의 원래 함수를 부르고 있는 바로 그 자리 (그 안에서 곧바로 불리는 것은 같은 저장의 일부다)
+  var extractRefused = false; // 방금 쪽 뽑기(내보내기·합치기)를 받지 않았다: 같은 사건의 뒤따르는 듣개가 표시를 세우지 않게 한다 (곧바로 내린다)
+  var hostAsked = false;      // 프로그램(호스트)이 시킨 저장이 감싼 저장 함수로 막 들어가는 참이다 (그 저장을 받지 않게 되면 호스트에 알린다: '저장하고 닫기'를 기다리고 있을 수 있다)
   // 저장이 도는 동안에는 글자를 고치지 않고, 글자를 고치는 동안에는 저장을 시작하지 않는다
   // (저장은 고치기 전의 문서로 만들어지므로, 사이에 끼어든 고침이 파일에 빠진 채 "저장됨"이 될 수 있다)
   function saveActive() { return saveDepth > 0 || savePosting > 0 || !!(app && app._saveInProgress); }
@@ -85,11 +90,102 @@
     var v = annDirty || mergedPending || contentEdited || (structKey() !== savedStruct) || editBoxChanged();
     if (dirty !== v) { dirty = v; window.__hostDirty = v; post("dirty|" + (v ? "1" : "0")); }
   }
-  function markSaved() {
-    annDirty = false;
+  // 파일에 쓴 서명·주석을 기억해 둔다. PDF.js 는 저장소에 새로 들어온 것만 "수정됨"으로 알린다. 그래서 이미 파일에 쓴 서명을
+  // 지우거나 옮기면, 화면은 파일과 달라졌는데도 닫을 때 묻지 않는다 → 그것을 여기서 잡는다 (annRemoved · annMovedCheck).
+  // 파일에 원래 있던 주석도 같다: 편집 도구에 들어가면 PDF.js 가 그 주석마다 편집기를 만들어 저장소에 넣어 두는데, 저장한 뒤에
+  // 그것을 지우거나 옮겨도 알리지 않는다 → 저장 처리가 읽어 갈 때 저장소에 있던 것은, 손대지 않아 파일에 쓰이지 않은 것까지 모두 적어 둔다.
+  var readKeys = null;       // 지금 도는(방금 돈) 저장 처리가 읽어 갈 때 저장소에 있던 것: 저장소의 열쇠 → 그때의 모습(annSeen)
+  var readCapture = false;   // 저장 처리가 저장소를 읽는 바로 그 순간이다 (그때 있던 것을 readKeys 에 적는다: wrapStorage)
+  var savedKeys = Object.create(null);   // 이 문서의 파일에 마지막으로 쓴 저장의 것 (같은 꼴). 문서를 다시 불러오면 비운다
+  var savedCount = 0;        // 그 가운데 파일에 쓰인 것의 수
+  var savedSeen = 0;         // 그 모두의 수 (손대지 않아 파일에 쓰이지 않은, 원래 있던 주석의 편집기까지)
+  // 저장소에 든 것(편집기, 또는 값으로 바로 든 것)의 자리: [쪽, x1, y1, x2, y2] (쪽 좌표). 알 수 없으면 null
+  function annPlace(v) {
+    try {
+      if (!v) return null;
+      var r = null;
+      // 서명·그리기 편집기: 편집기의 상자에는 화면 배율에 따라 달라지는 여백이 들어 있어서, 확대·축소만 해도 상자가 바뀐다
+      // → 그 여백을 뺀 상자(파일에 쓰이는 선의 상자)를 쓴다. 이것은 옮기거나 크기를 바꿀 때만 달라진다
+      if (typeof v.serializeDraw === "function") {
+        try { var d = v.serializeDraw(false); if (d && d.rect && d.rect.length === 4) r = d.rect; } catch (e) {}
+      }
+      if (!r) r = typeof v.getRect === "function" ? v.getRect(0, 0) : v.rect;
+      if (!r || r.length < 4) return null;
+      for (var i = 0; i < 4; i++) if (typeof r[i] !== "number" || !isFinite(r[i])) return null;
+      return [v.pageIndex | 0, r[0], r[1], r[2], r[3]];
+    } catch (e) { return null; }
+  }
+  // 저장 처리가 읽어 갈 때의 모습. p: 자리(모르면 null), d: 지운 것으로 표시돼 있었는지, m: 저장 처리에 넘어갔는지(파일에 쓰인다).
+  // m 이 false 인 것은 파일에 원래 있던 주석의 편집기로, 그때까지 손대지 않은 것이다 (PDF.js 는 그런 것을 저장 처리에 넘기지 않는다)
+  function annSeen(v, inMap) {
+    return { p: annPlace(v), d: !!(v && v.deleted), m: !!inMap };
+  }
+  // 그때의 모습(was)과 지금(v)이 다른지 (저장소에서 없어진 것은 annRemoved 가 잡는다)
+  function annDiffers(was, v) {
+    if (!v || !was) return false;
+    try {
+      if (!!v.deleted !== was.d) return true;                      // 지웠다 (PDF.js 는 원래 있던 주석을 지우면 저장소에 둔 채 표시만 한다), 또는 지운 것을 되살렸다
+      // 손대지 않았던 원래 주석: 이제 PDF.js 가 저장할 것으로 치면(옮김·크기·글자·색을 바꿨다) 달라진 것이다
+      if (!was.m) return typeof v.serialize === "function" && !!v.serialize(false, null);
+      if (!was.p) return false;                                    // (자리를 모르면 견주지 않는다)
+      var now = annPlace(v);
+      if (!now) return false;
+      if (was.p[0] !== now[0]) return true;
+      for (var i = 1; i < 5; i++) if (Math.abs(was.p[i] - now[i]) > 0.1) return true;   // (0.1pt: 화면에서 알아볼 수 없는 차이는 넘긴다)
+    } catch (e) {}
+    return false;
+  }
+  // 저장소에서 하나가 빠졌다 (지웠거나, 넣은 것을 되돌렸다). 파일에 쓰이지 않은 것(손대지 않은 원래 주석의 편집기: 편집 도구에서 나가면 빠진다)은 상관없다
+  function annRemoved(key) {
+    var rd = readKeys && readKeys[key], sv = savedKeys[key];
+    var late = saveActive() && !!(rd && rd.m);                     // 도는 저장이 이미 읽어 갔다 → 그 파일에는 들어간다
+    var differs = !!(sv && sv.m);                                  // 파일에 쓴 것이다 → 화면에서만 없어졌다
+    if (!late && !differs) return;
+    annDirty = true;
+    if (late) annLate = true;
+    recomputeDirty();
+  }
+  // 저장소가 비었다: 파일에 쓴 서명·주석이 없으면 저장할 것이 없고, 있으면 화면이 파일과 다르다
+  function annEmptied() {
+    if (annLate) return;                                         // (도는 저장이 읽어 간 뒤에 바뀐 것이 있다: 저장이 끝날 때 정한다)
+    annDirty = savedCount > 0;
+    recomputeDirty();
+  }
+  // 파일에 쓴(또는 도는 저장이 읽어 간) 서명·주석이 그때와 달라졌는지: 옮겼거나 크기를 바꿨거나, 원래 있던 주석을 지웠거나 고쳤다.
+  // PDF.js 는 이런 것을 저장소에 알리지 않는다. 마우스 단추나 글쇠를 뗀 뒤에 본다 (끌어 옮기기·크기 바꾸기·화살표 글쇠·지우기·
+  // 실행 취소는 모두 그렇게 끝난다). 올리기만 하고 내리지는 않는다.
+  function annMovedCheck() {
+    try {
+      var busy = saveActive() && !!readKeys;
+      if (!savedSeen && !busy) return;
+      if (annDirty && !busy) return;                               // (이미 "수정됨"이다: 여기서는 올리기만 하므로 볼 것이 없다)
+      var st = app && app.pdfDocument && app.pdfDocument.annotationStorage;
+      if (!st) return;
+      var moved = false, late = false, k;
+      for (k in savedKeys) if (annDiffers(savedKeys[k], st.getRawValue(k))) { moved = true; break; }
+      if (busy) for (k in readKeys) if (annDiffers(readKeys[k], st.getRawValue(k))) { late = true; break; }
+      if (!moved && !late) return;
+      annDirty = true;
+      if (late) annLate = true;
+      recomputeDirty();
+    } catch (e) {}
+  }
+  // read: 파일에 쓴 데이터를 만든 저장 처리가 저장소에서 읽어 간 것 (그때의 readKeys). 저장 처리를 거치지 않은 데이터면 null
+  function markSaved(read) {
+    savedKeys = read || Object.create(null);
+    if (readKeys === read) readKeys = null;
+    savedCount = 0;
+    savedSeen = 0;
+    for (var sk in savedKeys) { savedSeen++; if (savedKeys[sk].m) savedCount++; }
+    // 파일에 썼다. 다만 저장이 주석을 읽어 간 뒤에 넣은 주석이 있으면 그것은 파일에 없다 → "수정됨"으로 남긴다.
+    // (호스트는 파일을 쓰면서 "수정 없음"으로 돌려 두었으므로, 지금의 상태를 언제나 다시 알린다)
+    var late = annLate;
+    annLate = false;
+    annDirty = late;
     contentEdited = false;
     mergedPending = false;
     savedStruct = structKey();
+    dirty = null;
     recomputeDirty();
   }
 
@@ -174,13 +270,15 @@
     if (!app || !app.pdfDocument) { toast("열린 문서가 없습니다", true); return; }
     if (saveBlocked()) return;
     saveAsNext = false;
-    app.downloadOrSave();
+    hostAsked = true;
+    try { app.downloadOrSave(); } finally { hostAsked = false; }
   }
   function saveAs() {
     if (!app || !app.pdfDocument) { toast("열린 문서가 없습니다", true); return; }
     if (saveBlocked()) return;
     saveAsNext = true;
-    app.downloadOrSave();
+    hostAsked = true;
+    try { app.downloadOrSave(); } finally { hostAsked = false; }
   }
   function doPrint() {
     if (!app || !app.pdfDocument) { toast("열린 문서가 없습니다", true); return; }
@@ -212,7 +310,9 @@
   // 그러면 다른 프로그램에서 주석처럼 따로 집어 옮기거나 복사·삭제할 수 없다.
   //   평소 저장: 설정이 켜져 있으면 이번 저장에서 새로 넣었거나 자리를 옮긴 서명·그림(Stamp)만
   //   도구 메뉴: 고른 종류를 문서에 이미 있던 것까지 전부 (끝나면 다시 불러옴)
-  var INFO_KEYS = ["done", "skipped", "blocked", "failedPages", "noAppearance", "special", "comment", "overlap", "content"];
+  // 서명 도구로 넣은 서명을 박는 쪽은 쪽 전체를 그림 한 장으로 바꾼다 (아래 sigSave)
+  var INFO_KEYS = ["done", "skipped", "blocked", "failedPages", "noAppearance", "special", "comment", "overlap", "content",
+                   "sigDone", "sigKept", "sigRaster", "sigVector", "wiped", "wipeFailed"];
   function setFlattenDefault() {
     try {
       var tr = app && app.pdfDocument && app.pdfDocument._transport;
@@ -225,11 +325,38 @@
         var orig = tr.saveDocument;
         tr.__hostSaveWrapped = true;
         tr.saveDocument = function () {
+          var self = this, args = arguments;
           workerSaved = false;
           saveFailed = false;
-          return orig.apply(this, arguments).then(
-            function (d) { workerSaved = true; return d; },
+          self.__pkInfo = undefined;
+          readKeys = null;                     // (앞선 저장이 적어 둔 것은 버린다: 아래 once 가 읽어 갈 때 새로 적는다)
+          saveRunning++;
+          // (저장 처리는 불리는 그 자리에서 주석을 읽어 간다: 그 뒤에 바뀐 주석만 "늦은 것"이다)
+          // PDF.js 는 이미 "수정됨"인 동안에는 주석이 더 바뀌어도 알리지 않고, 저장 처리가 끝난 뒤에야 "수정 없음"으로 돌린다.
+          // 주석을 읽어 간 바로 지금 돌려 두어야 그 뒤에 바뀐 것을 알 수 있다 (우리 표시는 saveRunning 동안에는 내려가지 않는다)
+          var once = function () {
+            annLate = false;
+            readKeys = Object.create(null);    // (이번에 읽어 갈 때 저장소에 있는 것을 새로 적는다: wrapStorage 의 serializable)
+            readCapture = true;
+            var p;
+            try { p = orig.apply(self, args); } finally { readCapture = false; }
+            try { self.annotationStorage.resetModified(); } catch (e) {}
+            return p;
+          };
+          // 박아 넣기가 켜져 있으면: 서명을 박은 쪽은 그림으로 바꾼다 (그럴 쪽이 없으면 저장 처리는 한 번으로 끝난다)
+          var run = self.pkFlatten
+            ? sigSave(self, once, true).then(function (r) { self.__pkInfo = r.info; return r.data; })
+            : Promise.resolve().then(once);
+          // "수정됨" 표시는 여기서 내리지 않는다: 만든 데이터를 파일에 다 쓴 뒤에 내린다(markSaved).
+          // 파일을 쓰지 못했거나 저장을 취소했으면 저장하지 않은 주석이 그대로 있으므로 표시도 그대로다.
+          return run.then(
+            function (d) {
+              saveRunning--;
+              workerSaved = true;
+              return d;
+            },
             function (e) {
+              saveRunning--;
               saveFailed = true;
               post("log|saveDocument failed: " + (e && e.message ? e.message : e));
               throw e;
@@ -239,8 +366,22 @@
         if (typeof tr.extractPages === "function") {
           var origExtract = tr.extractPages;
           tr.extractPages = function () {
+            // 고른 쪽 내보내기와 합치기는 저장 단추를 거치지 않고 여기로 바로 온다. 다른 저장이 돌고 있으면(만든 데이터를 파일에 쓰는 중이어도)
+            // 받지 않는다: 둘이 섞이면 "다음에 넘어올 데이터는 내보낼 것"이라는 표시가 엉뚱한 데이터에 쓰여, 내보낼 쪽들이 이 문서의 파일을
+            // 덮어쓸 수 있다. (쪽을 지우거나 옮긴 것의 저장은 감싼 저장 함수 안에서 곧바로 불리므로 그대로 간다)
+            if (chainSync === 0 && saveActive()) {
+              extractRefused = true;
+              Promise.resolve().then(function () { extractRefused = false; });
+              toast("저장하는 중입니다. 끝난 뒤에 다시 해 주세요", true);
+              return Promise.resolve(null);
+            }
             saveDepth++;
-            var done = function () { saveDepth--; };
+            // PDF.js 는 쪽을 뽑고 나면 "주석 수정 없음"으로 돌린다. 뽑은 것을 다른 파일로 내보냈을 뿐이면 열려 있는 문서에 넣은
+            // 주석(서명 등)은 아직 저장되지 않았다 → 저장 처리와 마찬가지로 그것을 받지 않는다 (이 문서의 파일에 쓴 저장이면 markSaved 가 내린다)
+            saveRunning++;
+            annLate = false;                 // (쪽을 뽑는 일도 불리는 그 자리에서 주석을 읽어 간다)
+            readKeys = null;                 // (이 길로 쓴 파일은 다시 불러오므로, 무엇이 들어갔는지는 적어 두지 않는다)
+            var done = function () { saveDepth--; saveRunning--; };
             // 만들지 못하면(빈 답) PDF.js 는 저장을 그만둔다 → 이 저장을 위해 세워 둔 표시가 다음 저장에 쓰이지 않게 내린다
             var failed = function () {
               var pending = exportNext || structSaveNext || saveAsNext;
@@ -261,8 +402,445 @@
   function flattenResult(transport) {
     try {
       var tr = transport || app.pdfDocument._transport;
+      // 박아 넣기가 켜진 저장은 결과를 이미 읽어 두었다 (서명한 쪽을 그림으로 바꿀지 정하느라)
+      if (tr.__pkInfo !== undefined) { var kept = tr.__pkInfo; tr.__pkInfo = undefined; return Promise.resolve(kept); }
       return tr.messageHandler.sendWithPromise("PkFlattenResult", null).then(null, function () { return null; });
     } catch (e) { return Promise.resolve(null); }
+  }
+
+  // 서명한 쪽은 그림으로 ------------------------------------------------------------------------------
+  // 서명 도구로 넣은 서명은 선 그림(벡터)이라, 쪽 내용으로 박아도 다른 프로그램에서 그 선 그림만 깨끗하게 떼어 낼 수 있다.
+  // 그래서 서명을 박는 쪽은 쪽 전체를 그림 한 장으로 바꿔 저장한다 (원래 내용은 보이지 않게 남으므로 글자 찾기·선택은 그대로 된다).
+  //   1) 평소대로 저장 처리를 돌린다. 작업자는 서명을 선 그림으로 박고, 그런 쪽이 어디인지(sigPages) 알려 준다. 없으면 이것이 결과다.
+  //   2) 그 결과를 임시 문서로 열어 그 쪽들을 그린다 (서명이 박힌 모습 그대로, 남는 주석은 빼고).
+  //   3) 그린 그림을 실어 저장 처리를 다시 돌린다 → 작업자는 선 그림 대신 쪽 전체 그림을 넣고, 선 그림은 파일에 쓰지 않는다.
+  //      그린 그림이 뷰어에 열려 있는 문서의 그 쪽과 같은 모습인지도 본다 (sigSameAsShown: 임시 문서가 글자나 그림을 빠뜨리고 그리는 경우를 잡는다).
+  //   4) 결과를 다시 열어, 그 쪽이 2)에서 그린 것과 같게 보이는지 확인한다.
+  // 2)~4)가 잘못되면 1)의 결과(선 그림)를 쓰고, 그렇게 됐다는 것을 알린다(sigVector). 저장 자체를 막지는 않는다.
+  var SIG_SCALE = 4;                 // 쪽을 그리는 배율: 1pt 에 4화소 (288 dpi)
+  var SIG_MAX_PIXELS = 24e6;         // 한 쪽의 화소 수 상한 (넘으면 배율을 낮춘다)
+  var SIG_MAX_SIDE = 16000;          // 한 변의 화소 수 상한
+  var SIG_JPEG_OVER = 1024 * 1024;   // 무손실로 압축한 그림이 이보다 크면(사진·스캔이 든 쪽) JPEG 도 만들어 보고, 훨씬 작으면 그것을 쓴다
+  var SIG_BLOCK = 8;                 // 확인할 때 견주는 칸의 크기 (화소)
+  var SIG_DRAW_SWITCH = 30000;       // 화면용으로 한 쪽을 그리는 데 이보다 오래 걸리면(ms) 인쇄용으로 다시 그린다
+  var SIG_DRAW_LIMIT = 120000;       // 인쇄용으로도 이보다 오래 걸리면 그만둔다
+  var SIG_TOTAL_LIMIT = 240000;      // 한 번의 저장에서 쪽을 그리는 데(그림 만들기 + 확인) 쓰는 시간의 상한. 넘으면 그만두고 평소대로 저장한다
+  // 열려 있는 문서와 견줄 때의 기준 (칸 평균의 차이, 0~255). 같은 내용을 같은 설정으로 그린 것이라 보통은 0 이다.
+  // 글자나 그림이 빠지면 그 칸은 훨씬 크게 다르다 (옅은 것이 빠져도 걸리도록, 저장 결과를 확인할 때의 기준보다 빡빡하게 둔다)
+  var SIG_SAME_MEAN = 0.5, SIG_SAME_MAX = 8;
+  var SIG_SEEN_MIN = 0.5;            // 박은 자리를 뺀 나머지가 쪽의 이만큼도 안 되면, 박기 전의 쪽을 따로 그려 통째로 견준다
+  var sigLastInfo = null;            // 마지막 저장의 박아 넣기 결과 (자체 시험이 읽는다)
+  var sigLastDiff = null;            // 마지막 확인에서 잰 차이 (자체 시험이 읽는다)
+  var sigLastWhy = "";               // 마지막 저장에서 서명한 쪽을 그림으로 바꾸지 못한 까닭 (자체 시험이 읽는다)
+  var sigUnbaked = 0;                // 박기 전의 쪽을 따로 그려 견준 횟수 (자체 시험이 읽는다)
+  var sigSwitches = 0;               // 화면용으로 그리다 인쇄용으로 바꿔 다시 그린 횟수 (자체 시험이 읽는다)
+  // 자체 시험이 쓰는 창구. test 는 평소에는 비어 있다:
+  //   { forceJpeg: JPEG 길로, print: 화면이 가려졌을 때처럼 그린다, failCheck: 확인이 실패한 것으로, between(): 쪽을 그린 뒤 다시 저장하기 전에 부른다,
+  //     drawLimits: [화면용으로 그리다 인쇄용으로 바꾸는 시간, 인쇄용을 그만두는 시간] (ms), afterLast(): 마지막 저장 처리가 끝난 뒤(확인하기 전)에 부른다,
+  //     budget: 한 번의 저장에서 쪽을 그리는 데 쓰는 시간의 상한 (ms), plainOpen: 임시 문서를 뷰어의 설정 없이 연다,
+  //     maskAll: 박은 것이 쪽을 다 덮은 것으로 본다 (박기 전의 쪽을 따로 그려 견주게 된다) }
+  window.__pkSig = {
+    last: function () { return sigLastInfo || {}; },
+    diff: function () { return sigLastDiff || {}; },
+    why: function () { return sigLastWhy; },
+    unbaked: function () { return sigUnbaked; },
+    switches: function () { return sigSwitches; },
+    test: null
+  };
+  function sigTest() { return (window.__pkSig && window.__pkSig.test) || {}; }
+
+  function sigAsk(tr) {
+    return tr.messageHandler.sendWithPromise("PkFlattenResult", null).then(null, function () { return null; });
+  }
+  // 서명을 박았지만 아직 그림으로 바꾸지 않은 쪽들 (0부터)
+  function sigTodo(info) {
+    var out = [];
+    var pages = info && info.sigPages, done = (info && info.rastered) || [];
+    if (!pages) return out;
+    for (var i = 0; i < pages.length; i++) if (done.indexOf(pages[i]) < 0) out.push(pages[i]);
+    return out;
+  }
+  // 뷰어가 문서를 열 때 넘기는 것과 같은 설정 (글자 대응표 cmaps·기본 글꼴·wasm·색 프로파일이 있는 곳 등).
+  // 임시 문서를 이것 없이 열면 ① 글꼴이 들어 있지 않은 한글·일본어·중국어 문서는 글자 대응표를 읽지 못해 그 글자가 빠진 채 그려지고
+  // (그 그림으로 쪽을 바꾸면 글자가 사라진다), ② 작업자 쪽의 공통 설정이 임시 문서의 것으로 바뀌어, 임시 문서를 닫은 뒤
+  // 본 문서의 스캔 그림(JBIG2·JPEG 2000)이 풀리지 않을 수 있다.
+  // 설정을 읽지 못하면 null (그러면 임시 문서로 쪽 그림을 만들지 않는다: sigOpen 이 오류를 낸다)
+  function apiOptions() {
+    try {
+      var ao = window.PDFViewerApplicationOptions;
+      var all = ao && typeof ao.getAll === "function" ? ao.getAll(0x04) : null;     // 0x04 = OptionKind.API (viewer.mjs 의 open() 과 같다)
+      if (!all || typeof all.cMapUrl !== "string" || typeof all.standardFontDataUrl !== "string") return null;
+      var out = {};
+      for (var k in all) out[k] = all[k];
+      return out;
+    } catch (e) { return null; }
+  }
+  function sigOpen(bytes) {            // bytes 는 작업자 쪽으로 옮겨 간다 (더 쓸 것이면 사본을 넘길 것)
+    // (plainOpen: 자체 시험이, 설정 없이 열었을 때 글자가 빠진 그림을 알아채는지 보려고 쓴다)
+    var opts = sigTest().plainOpen === true ? {} : apiOptions();
+    if (!opts) throw new Error("뷰어의 설정을 읽지 못했습니다");
+    opts.data = bytes;
+    if (editPassword) opts.password = editPassword;
+    try {
+      var w = app.pdfLoadingTask && app.pdfLoadingTask._worker;
+      if (w && !w.destroyed) opts.worker = w;
+    } catch (e) {}
+    return globalThis.pdfjsLib.getDocument(opts);
+  }
+  function sigClose(task) {
+    try { return task ? Promise.resolve(task.destroy()).then(null, function () {}) : Promise.resolve(); }
+    catch (e) { return Promise.resolve(); }
+  }
+  function sigDeflate(bytes) {
+    var cs = new CompressionStream("deflate");
+    var w = cs.writable.getWriter();
+    w.write(bytes).then(function () { return w.close(); }).then(null, function () {});
+    return new Response(cs.readable).arrayBuffer().then(function (b) { return new Uint8Array(b); });
+  }
+  // 한 쪽을 돌리지 않은 채(쪽 좌표 그대로) 흰 바탕에 그린다. 주석은 그리지 않는다. ppu: 쪽 좌표 1 에 몇 화소인지
+  // PDF.js 는 화면용으로 그릴 때 화면이 보일 때만 도는 시계(requestAnimationFrame)를 쓴다. 창을 내리거나 다른 탭으로 가면
+  // 그리다 만 채 멈춰 저장이 끝나지 않으므로, 화면이 가려져 있으면(또는 그리는 도중에 가려지면) "인쇄용"으로 그린다
+  // (그 시계를 쓰지 않는다. 주석은 어차피 그리지 않으므로 모습은 같다).
+  // deadline: 이 저장에서 쪽을 그리는 일을 끝내야 하는 때 (Date.now() 기준; 없으면 쪽마다의 상한만 본다)
+  async function sigDraw(page, scale, deadline) {
+    var vp = page.getViewport({ scale: scale, rotation: 0 });
+    var w = Math.max(1, Math.ceil(vp.width - 0.001)), h = Math.max(1, Math.ceil(vp.height - 0.001));
+    var forPrint = !!document.hidden || sigTest().print === true;
+    for (var attempt = 0; ; attempt++) {
+      var left = deadline ? deadline - Date.now() : Infinity;
+      if (left <= 0) throw new Error("쪽을 그리는 데 너무 오래 걸립니다");
+      var c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      var ctx = c.getContext("2d", { willReadFrequently: true });
+      if (!ctx) throw new Error("그림판을 만들지 못했습니다");
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, w, h);
+      var args = { canvasContext: ctx, viewport: vp, annotationMode: globalThis.pdfjsLib.AnnotationMode.DISABLE };
+      if (forPrint) args.intent = "print";
+      var task = page.render(args), switched = false, late = false;
+      var onHide = function () { if (document.hidden && !forPrint && !switched) { switched = true; try { task.cancel(); } catch (e) {} } };
+      document.addEventListener("visibilitychange", onHide);
+      // 끝나지 않는 그리기 때문에 저장이 영영 끝나지 않는 일이 없게 한다: 화면용이 오래 걸리면 인쇄용으로 다시 그리고,
+      // 그것도 끝나지 않으면 그만둔다 (그러면 이 쪽은 그림으로 바꾸지 못한 것으로 저장하고 알린다)
+      var limits = sigTest().drawLimits || [SIG_DRAW_SWITCH, SIG_DRAW_LIMIT];
+      var limit = forPrint ? limits[1] : limits[0];
+      var watch = setTimeout((function (print, total) {
+        return function () {
+          if (print || total) late = true; else switched = true;
+          try { task.cancel(); } catch (e) {}
+        };
+      })(forPrint, left <= limit), Math.min(limit, left));
+      try {
+        await task.promise;
+      } catch (e) {
+        c.width = c.height = 0;
+        if (late) throw new Error("쪽을 그리는 데 너무 오래 걸립니다");
+        if (!switched || attempt > 0) throw e;
+        forPrint = true;                 // 그리는 도중에 화면이 가려졌다(또는 오래 걸린다): 인쇄용으로 처음부터 다시 그린다
+        sigSwitches++;
+        continue;
+      } finally {
+        clearTimeout(watch);
+        document.removeEventListener("visibilitychange", onHide);
+      }
+      var px = ctx.getImageData(0, 0, w, h).data;
+      return { canvas: c, px: px, w: w, h: h, ppu: vp.scale * (vp.userUnit || 1) };
+    }
+  }
+  // 견주기용으로 줄인 그림: 가로세로 SIG_BLOCK 화소 칸마다의 평균 (빨강·초록·파랑 따로)
+  function sigSmall(px, w, h) {
+    var B = SIG_BLOCK, sw = Math.floor(w / B), sh = Math.floor(h / B);
+    if (sw < 1 || sh < 1) return null;
+    var sum = new Float32Array(sw * sh * 3);
+    for (var y = 0; y < sh * B; y++) {
+      var row = ((y / B) | 0) * sw * 3, base = y * w * 4;
+      for (var x = 0; x < sw * B; x++) {
+        var o = row + ((x / B) | 0) * 3, i = base + x * 4;
+        sum[o] += px[i]; sum[o + 1] += px[i + 1]; sum[o + 2] += px[i + 2];
+      }
+    }
+    return { w: sw, h: sh, sum: sum };
+  }
+  // 두 줄인 그림의 차이: 칸 평균의 차이(0~255)의 평균과 최댓값
+  function sigDiff(a, b) {
+    if (!a || !b || a.w !== b.w || a.h !== b.h) return null;
+    var n = a.sum.length, k = SIG_BLOCK * SIG_BLOCK, total = 0, max = 0;
+    for (var i = 0; i < n; i++) {
+      var d = Math.abs(a.sum[i] - b.sum[i]) / k;
+      total += d;
+      if (d > max) max = d;
+    }
+    return { mean: total / n, max: max };
+  }
+  // 한 쪽을 그려, 쪽 전체 그림으로 쓸 데이터를 만든다 → { w, h, ppu, gray, filter, data, small }
+  async function sigRasterPage(page, deadline) {
+    var scale = SIG_SCALE;
+    var vp = page.getViewport({ scale: scale, rotation: 0 });
+    var k = Math.min(1, Math.sqrt(SIG_MAX_PIXELS / (vp.width * vp.height)), SIG_MAX_SIDE / Math.max(vp.width, vp.height));
+    if (k < 1) scale *= k;
+    var shot = await sigDraw(page, scale, deadline);
+    var px = shot.px, w = shot.w, h = shot.h, n = w * h, i, j;
+    // 견주기용으로 줄인 그림은 파일에 넣는 값 그대로 만든다. 그린 색 그대로 줄인 것을 먼저 만들어 둔다 (회색으로 줄이지 않고 넣을 때 쓴다)
+    var shown = sigSmall(px, w, h);
+    // 색이 없는 쪽(글자만 있는 쪽이 대개 그렇다)은 회색 한 가지로 줄인다. 색이 거의 없는 쪽(빨강·초록·파랑이 2 안에서만 다르다)도 그렇게 한다
+    var gray = true, tinted = false;
+    for (i = 0, j = 0; i < n; i++, j += 4) {
+      var r = px[j], g = px[j + 1], b = px[j + 2];
+      if (r !== g || g !== b) {
+        tinted = true;
+        if (Math.abs(r - g) > 2 || Math.abs(g - b) > 2 || Math.abs(r - b) > 2) { gray = false; break; }
+      }
+    }
+    var raw;
+    if (gray) {
+      raw = new Uint8Array(n);
+      for (i = 0, j = 0; i < n; i++, j += 4) {
+        var v = (px[j] + 2 * px[j + 1] + px[j + 2] + 2) >> 2;
+        raw[i] = v;
+        px[j] = px[j + 1] = px[j + 2] = v;       // (아래에서 견주기용 그림을 만들 때 파일에 넣는 값 그대로 쓰도록)
+      }
+    } else {
+      raw = new Uint8Array(n * 3);
+      for (i = 0, j = 0; i < n; i++, j += 4) { raw[i * 3] = px[j]; raw[i * 3 + 1] = px[j + 1]; raw[i * 3 + 2] = px[j + 2]; }
+    }
+    var out = { w: w, h: h, ppu: shot.ppu, gray: gray, filter: "FlateDecode", data: await sigDeflate(raw),
+                small: (gray && tinted) ? sigSmall(px, w, h) : shown };
+    raw = null;
+    var force = sigTest().forceJpeg === true;
+    if (out.data.length > SIG_JPEG_OVER || force) {
+      var blob = await canvasToBlob(shot.canvas, "image/jpeg", 0.92);
+      var jpeg = blob ? new Uint8Array(await blob.arrayBuffer()) : null;
+      if (jpeg && jpeg.length > 3 && jpeg[0] === 0xff && jpeg[1] === 0xd8 && (force || jpeg.length < out.data.length * 0.7)) {
+        out.gray = false;
+        out.filter = "DCTDecode";
+        out.data = jpeg;
+        // JPEG 은 그림판에 그린 색 그대로 만든다 → 견주기용 그림도 회색으로 줄이기 전의 것이어야 한다. (회색으로 줄인 것을 그대로 두면,
+        // 색이 옅게 도는 스캔 쪽은 열려 있는 문서와 견줄 때 칸마다 1쯤 달라 "다르다"로 잘못 나오고, 서명이 보호되지 않은 채 저장된다)
+        out.small = shown;
+      }
+    }
+    shot.canvas.width = shot.canvas.height = 0;
+    return out;
+  }
+  // 색이 없는 쪽은 회색 한 가지로 줄여 파일에 넣는다 (sigRasterPage). 그런 쪽 그림과 견줄 그림도 같은 식으로 줄여 놓는다
+  function sigToGray(px) {
+    for (var j = 0, n = px.length; j < n; j += 4) {
+      var v = (px[j] + 2 * px[j + 1] + px[j + 2] + 2) >> 2;
+      px[j] = px[j + 1] = px[j + 2] = v;
+    }
+  }
+  // 두 줄인 그림의 차이를, 가린 칸(mask 가 1 인 칸)은 빼고 잰다
+  function sigDiffMasked(a, b, mask) {
+    if (!a || !b || a.w !== b.w || a.h !== b.h) return null;
+    var k = SIG_BLOCK * SIG_BLOCK, total = 0, max = 0, count = 0;
+    for (var j = 0, n = a.w * a.h; j < n; j++) {
+      if (mask[j]) continue;
+      for (var c = 0; c < 3; c++) {
+        var d = Math.abs(a.sum[j * 3 + c] - b.sum[j * 3 + c]) / k;
+        total += d;
+        if (d > max) max = d;
+      }
+      count += 3;
+    }
+    return { mean: count ? total / count : 0, max: max, count: count };
+  }
+  // 쪽 그림(ra)이, 뷰어에 열려 있는 문서의 그 쪽과 같은 모습인지 — 서명·그림을 박은 자리(rects, 쪽 좌표) 밖에서. 다르면 까닭을 적은 글, 같으면 "".
+  // 쪽 그림은 저장 결과를 임시 문서로 열어 그린 것이다. 임시 문서가 본 문서와 다르게 그려지면(글꼴이나 그림을 읽지 못한 경우 등)
+  // 글자가 빠진 그림으로 쪽이 바뀐다. 아래 sigCheck 는 그 그림과 저장 결과(둘 다 임시 문서로 그린 것)만 견주므로 이것을 잡지 못한다.
+  async function sigSameAsShown(tr, pageIndex, ra, rects, deadline) {
+    if (!ra.small) return "";            // (견주는 칸 하나보다 작은 쪽: 견줄 것이 없다)
+    var doc = app && app.pdfDocument;
+    if (!doc || doc._transport !== tr) return "the document was replaced while it was being saved";
+    var page = await doc.getPage(pageIndex + 1);
+    var scale = ra.ppu / (page.userUnit || 1);
+    var shot = await sigDraw(page, scale, deadline);
+    var small = null;
+    if (shot.w === ra.w && shot.h === ra.h) {
+      if (ra.gray) sigToGray(shot.px);
+      small = sigSmall(shot.px, shot.w, shot.h);
+    }
+    shot.canvas.width = shot.canvas.height = 0;
+    if (!small) return "page " + (pageIndex + 1) + ": size " + ra.w + "x" + ra.h + " vs the open document " + shot.w + "x" + shot.h;
+    // 박은 자리의 칸은 견주지 않는다 (그림에는 서명·그림이 있고, 열려 있는 문서의 쪽 내용에는 없다). 가장자리 번짐을 생각해 한 칸씩 넓힌다
+    var vp = page.getViewport({ scale: scale, rotation: 0 });
+    var mask = new Uint8Array(small.w * small.h), B = SIG_BLOCK;
+    for (var i = 0; i < (rects || []).length; i++) {
+      var r = rects[i];
+      if (!r || r.length < 4) continue;
+      var p = vp.convertToViewportPoint(r[0], r[1]), q = vp.convertToViewportPoint(r[2], r[3]);
+      var x0 = Math.max(0, Math.floor(Math.min(p[0], q[0]) / B) - 1), x1 = Math.min(small.w - 1, Math.floor(Math.max(p[0], q[0]) / B) + 1);
+      var y0 = Math.max(0, Math.floor(Math.min(p[1], q[1]) / B) - 1), y1 = Math.min(small.h - 1, Math.floor(Math.max(p[1], q[1]) / B) + 1);
+      for (var y = y0; y <= y1; y++) for (var x = x0; x <= x1; x++) mask[y * small.w + x] = 1;
+    }
+    if (sigTest().maskAll === true) for (var m = 0; m < mask.length; m++) mask[m] = 1;
+    var same = sigDiffMasked(ra.small, small, mask);
+    if (!same) return "page " + (pageIndex + 1) + ": could not be compared with the open document";
+    if (same.mean > SIG_SAME_MEAN || same.max > SIG_SAME_MAX) {
+      return "page " + (pageIndex + 1) + ": not what the open document shows (mean " + same.mean.toFixed(2) + ", max " + same.max.toFixed(1) + ")";
+    }
+    // (기준에는 못 미쳐도 0 이 아닌 차이는 적어 둔다)
+    if (same.mean > 0.05 || same.max > 1) {
+      post("log|sigSave: page " + (pageIndex + 1) + " is slightly different from the open document (mean " + same.mean.toFixed(2) + ", max " + same.max.toFixed(1) + ")");
+    }
+    // 박은 것이 쪽을 넓게 덮으면 위에서 견준 칸이 얼마 안 된다 (그 밑의 글자가 그림에서 빠져도 모른다)
+    // → 박기 전의 쪽을 임시 문서로 그려, 열려 있는 문서가 그린 것과 통째로 견준다
+    if (same.count < small.w * small.h * 3 * SIG_SEEN_MIN) {
+      return await sigSameUnbaked(doc, pageIndex, scale, small, ra.gray, deadline);
+    }
+    return "";
+  }
+  // 박기 전의 쪽: 열려 있는 문서의 바이트를 임시 문서로 열어 그린 것이, 열려 있는 문서가 그린 것(shown: 줄인 그림)과 같은지.
+  // 다르면 까닭을 적은 글, 같으면 "". (쪽 그림을 만드는 임시 문서와 같은 방식으로 여는 문서다: 이것이 다르게 그려지면 쪽 그림도 믿을 수 없다)
+  async function sigSameUnbaked(doc, pageIndex, scale, shown, gray, deadline) {
+    sigUnbaked++;
+    var task = sigOpen(await doc.getData());
+    try {
+      var tmp = await task.promise;
+      var page = await tmp.getPage(pageIndex + 1);
+      var shot = await sigDraw(page, scale, deadline);
+      if (gray) sigToGray(shot.px);
+      var same = sigDiff(shown, sigSmall(shot.px, shot.w, shot.h));
+      shot.canvas.width = shot.canvas.height = 0;
+      try { page.cleanup(); } catch (e) {}
+      if (!same) return "page " + (pageIndex + 1) + ": a copy of the open document could not be compared with it";
+      if (same.mean > SIG_SAME_MEAN || same.max > SIG_SAME_MAX) {
+        return "page " + (pageIndex + 1) + ": a copy of the open document is not drawn like it (mean " + same.mean.toFixed(2) + ", max " + same.max.toFixed(1) + ")";
+      }
+      return "";
+    } finally {
+      await sigClose(task);
+    }
+  }
+  // 저장 결과(bytes)에서 그 쪽들이 그림을 만들 때 그린 모습과 같게 보이는지. 다르면 까닭을 적은 글, 같으면 "".
+  async function sigCheck(bytes, rasters, deadline) {
+    if (sigTest().failCheck === true) return "failed on purpose (test)";
+    var task = sigOpen(bytes.slice(0));
+    try {
+      var doc = await task.promise;
+      for (var key in rasters) {
+        var ra = rasters[key];
+        var page = await doc.getPage(parseInt(key, 10) + 1);
+        var shot = await sigDraw(page, ra.ppu / (page.userUnit || 1), deadline);
+        var same = shot.w === ra.w && shot.h === ra.h ? sigDiff(ra.small, sigSmall(shot.px, shot.w, shot.h)) : null;
+        shot.canvas.width = shot.canvas.height = 0;
+        try { page.cleanup(); } catch (e) {}
+        if (ra.small && !same) return "page " + (parseInt(key, 10) + 1) + ": size " + shot.w + "x" + shot.h + " vs " + ra.w + "x" + ra.h;
+        if (same) {
+          sigLastDiff = same;
+          // 무손실 그림이면 거의 0 이다. JPEG 은 칸 평균이 조금 달라진다. 그림이 깨졌거나 자리가 어긋나면 훨씬 크다
+          var limit = ra.filter === "DCTDecode" ? { mean: 3, max: 40 } : { mean: 1.5, max: 24 };
+          if (same.mean > limit.mean || same.max > limit.max) {
+            return "page " + (parseInt(key, 10) + 1) + ": differs (mean " + same.mean.toFixed(2) + ", max " + same.max.toFixed(1) + ")";
+          }
+        }
+      }
+      return "";
+    } finally {
+      await sigClose(task);
+    }
+  }
+  // 저장소에 편집기가 아니라 값으로 바로 든 그림(자체 시험이 그렇게 심는다)은, 저장 처리에 넘기면 작업자 쪽으로 옮겨 가 다시 못 쓴다.
+  // 저장 처리를 두 번 돌릴 수 있도록, 넘길 때마다 사본을 대신 넣었다가 끝나면 원래 것으로 되돌린다.
+  // (편집기는 저장할 때마다 그림 사본을 새로 내놓으므로 이럴 필요가 없다)
+  async function sigRawBitmaps(tr, list) {
+    var st = tr.annotationStorage, i;
+    if (st && typeof ImageBitmap !== "undefined" && typeof Symbol !== "undefined" && typeof st[Symbol.iterator] === "function") {
+      var it = st[Symbol.iterator]();
+      for (var e = it.next(); !e.done; e = it.next()) {
+        var v = e.value && e.value[1], known = false;
+        if (!v || typeof v.serialize === "function" || !(v.bitmap instanceof ImageBitmap)) continue;
+        for (i = 0; i < list.length; i++) if (list[i].value === v) known = true;
+        if (!known) list.push({ value: v, bitmap: v.bitmap });      // (처음 본 것: 지금 든 그림이 원래 것이다)
+      }
+    }
+    for (i = 0; i < list.length; i++) list[i].value.bitmap = await createImageBitmap(list[i].bitmap);
+    return list;
+  }
+  function sigRawRestore(list) {
+    for (var i = 0; i < list.length; i++) list[i].value.bitmap = list[i].bitmap;
+  }
+  // tr: 저장할 문서의 transport (tr.pkFlatten 에 박아 넣기 조건이 들어 있다). once(): 저장 처리를 한 번 돌려 바이트를 돌려준다.
+  // 돌려주는 것: { data, info } — info 는 박아 넣기 결과에 sigRaster(그림으로 바꾼 쪽 수)·sigVector(바꾸지 못한 쪽 수)를 더한 것
+  async function sigSave(tr, once, mainDoc) {
+    var base = tr.pkFlatten;
+    // 박아 넣기 조건에 쪽 그림을 실었다가 끝나면 되돌린다. 그 사이에 다른 곳에서 조건을 바꿨으면(설정을 끈 경우) 그것을 건드리지 않는다
+    var mine = base;
+    function setFlatten(v) { if (tr.pkFlatten === mine) tr.pkFlatten = v; mine = v; }
+    var raws = [];
+    if (mainDoc) await sigRawBitmaps(tr, raws);
+    var probe = null;
+    sigLastWhy = "";
+    function finish(data, info) {
+      info.sigRaster = (info.rastered || []).length;
+      info.sigVector = sigTodo(info).length;
+      return { data: data, info: info };
+    }
+    try {
+      var data = await once();
+      var info = (await sigAsk(tr)) || {};
+      if (!sigTodo(info).length) return finish(data, info);
+      // 서명을 선 그림으로 박은 쪽이 있다 → 그 쪽들을 그림으로 바꿔 다시 저장한다
+      var why = "";
+      try {
+        if (mainDoc) toast("서명한 쪽을 그림으로 바꾸는 중…");
+        var rasters = {}, send = {};
+        var deadline = Date.now() + (sigTest().budget || SIG_TOTAL_LIMIT);
+        // 그리는 사이에 서명·그림을 더 넣거나 옮기면 작업자는 그 쪽의 그림을 쓰지 않고 다시 알려 온다 → 그 쪽을 새로 그려 다시 저장한다
+        for (var round = 0; round < 3; round++) {
+          var todo = sigTodo(info);
+          if (!todo.length) break;
+          await sigClose(probe);
+          probe = sigOpen(data);               // (data 는 임시 문서가 가져간다)
+          data = null;
+          var pdoc = await probe.promise;
+          for (var i = 0; i < todo.length; i++) {
+            var page = await pdoc.getPage(todo[i] + 1);
+            var ra = await sigRasterPage(page, deadline);
+            try { page.cleanup(); } catch (e) {}
+            var placed = info.sigRects[info.sigPages.indexOf(todo[i])];
+            if (mainDoc) {
+              // 그 그림이 지금 화면에 보이는 문서의 그 쪽과 같은 모습인지 (박은 자리 밖에서). 다르면 그림으로 바꾸지 않는다
+              var differs = await sigSameAsShown(tr, todo[i], ra, placed, deadline);
+              if (differs) throw new Error(differs);
+            }
+            rasters[todo[i]] = ra;
+            send[todo[i]] = { w: ra.w, h: ra.h, ppu: ra.ppu, gray: ra.gray, filter: ra.filter, data: ra.data, rects: placed };
+          }
+          var between = sigTest().between;
+          if (typeof between === "function") { window.__pkSig.test.between = null; await between(); }
+          if (mainDoc) await sigRawBitmaps(tr, raws);
+          setFlatten(Object.assign({}, base, { raster: send }));
+          data = await once();
+          info = (await sigAsk(tr)) || {};
+        }
+        await sigClose(probe);                 // (임시 문서는 더 쓰지 않는다: 큰 문서에서 메모리를 먼저 돌려준다)
+        probe = null;
+        var afterLast = sigTest().afterLast;
+        if (typeof afterLast === "function") { window.__pkSig.test.afterLast = null; await afterLast(); }
+        if (sigTodo(info).length) why = "the worker did not use the page images";
+        else {
+          // 그림으로 바꾼 쪽이 그림을 만들 때 그린 모습 그대로 보이는지 확인한다
+          var used = {}, done = info.rastered || [];
+          for (var u = 0; u < done.length; u++) if (rasters[done[u]]) used[done[u]] = rasters[done[u]];
+          why = await sigCheck(data, used, deadline);
+          if (!why) return finish(data, info);
+        }
+      } catch (e) {
+        why = (e && e.message) ? e.message : String(e);
+      }
+      // 그림으로 바꾸지 못했다: 평소대로(서명을 선 그림으로 박아) 저장한다
+      sigLastWhy = why;
+      post("log|sigSave: could not turn the signed page(s) into images: " + why);
+      setFlatten(base);
+      if (mainDoc) await sigRawBitmaps(tr, raws);
+      data = await once();
+      info = (await sigAsk(tr)) || {};
+      return finish(data, info);
+    } finally {
+      setFlatten(base);
+      sigRawRestore(raws);
+      await sigClose(probe);
+    }
   }
   function addInfo(a, b) {
     if (!a && !b) return null;
@@ -309,40 +887,38 @@
   // 이미 만들어진 PDF 바이트에 주석으로 들어가 있는 서명·그림을, 자리(rects)로 찾아 박아 넣는다.
   // 쪽을 지우거나 순서를 바꾼 저장, 합친 문서의 저장은 PDF.js의 다른 길(ExtractPages)로 만들어져 평소의 박아 넣기를 거치지 않는다.
   // 그 바이트를 임시 문서로 열어 저장 처리(패치됨)를 한 번 더 거친다. 실패하면 받은 바이트를 그대로 돌려준다.
+  // 서명을 박은 쪽은 여기서도 쪽 전체 그림으로 바꾼다(sigSave). 이 길에서는 서명의 선 그림이 받은 바이트 안에 이미 들어 있으므로,
+  // 작업자가 저장 결과에서 그 객체 자리를 빈 객체로 덮어쓴다 (넣었다가 지운 서명의 것도 함께: wiped).
   function bakeBytes(data, rects) {
     var task = null;
     function finish(result) {
-      var p;
-      try { p = task ? Promise.resolve(task.destroy()) : Promise.resolve(); } catch (e) { p = Promise.resolve(); }
-      return p.then(function () { return result; }, function () { return result; });
+      return sigClose(task).then(function () { return result; });
     }
     return Promise.resolve().then(function () {
-      var opts = { data: data.slice(0) };      // 사본을 넘긴다 (넘긴 버퍼는 작업자 쪽으로 옮겨 가 못 쓰게 된다)
-      try {
-        var w = app.pdfLoadingTask && app.pdfLoadingTask._worker;
-        if (w && !w.destroyed) opts.worker = w;
-      } catch (e) {}
-      task = globalThis.pdfjsLib.getDocument(opts);
+      task = sigOpen(data.slice(0));           // 사본을 넘긴다 (넘긴 버퍼는 작업자 쪽으로 옮겨 가 못 쓰게 된다)
       return task.promise;
     }).then(function (tmp) {
       tmp._transport.pkFlatten = { subtypes: ["Stamp"], all: true, rects: rects };
-      return tmp.saveDocument().then(function (out) {
-        return flattenResult(tmp._transport).then(function (res) {
-          return finish({ data: (res && res.done) ? out : data, info: res });
-        });
+      return sigSave(tmp._transport, function () { return tmp.saveDocument(); }, false).then(function (r) {
+        var res = r.info;
+        return finish({ data: (res && (res.done || res.wiped)) ? r.data : data, info: res });
       });
     }).then(null, function (e) {
       post("log|bakeBytes failed: " + (e && e.message ? e.message : e));
       return finish({ data: data, info: { skipped: rects.length, content: rects.length, failedPages: 1 } });
     });
   }
-  // 저장이 끝난 뒤의 알림: 박아 넣은 수를 덧붙이고, 박지 못해 주석으로 남은 것이 있으면 호스트에도 알린다
+  // 저장이 끝난 뒤의 알림: 박아 넣은 수를 덧붙인다.
+  // (박지 못해 주석으로 남은 것이 있거나 서명을 보호하지 못했으면 호스트가 창으로도 알린다: 저장할 데이터에 결과를 함께 실어 보낸다 — 아래 download)
   function reportSaved(text, info) {
+    sigLastInfo = info || null;
     var n = info ? (info.done | 0) : 0;
     var missed = info ? ((info.skipped | 0) + (info.blocked | 0)) : 0;
-    var failedPages = info ? (info.failedPages | 0) : 0;
-    toast(text + (n ? "  (서명·그림 " + n + "개를 문서에 박아 넣음)" : "") + (missed ? "  ※ " + missed + "개는 박지 못해 주석으로 남음" : ""), false);
-    if (missed || failedPages) post("flatnote|" + encodeInfo(info));
+    var raster = info ? (info.sigRaster | 0) : 0;
+    // 서명을 보호하지 못한 경우: 쪽을 그림으로 바꾸지 못했거나(sigVector), 파일 안에 남은 선 그림을 지우지 못했다(wipeFailed)
+    var unsafe = info ? ((info.sigVector | 0) + (info.wipeFailed | 0)) : 0;
+    toast(text + (n ? "  (서명·그림 " + n + "개를 문서에 박아 넣음" + (raster ? ", 서명한 쪽은 그림으로 저장" : "") + ")" : "") +
+      (missed ? "  ※ " + missed + "개는 박지 못해 주석으로 남음" : "") + (unsafe ? "  ※ 서명을 보호하지 못함" : ""), false);
   }
   function flattenReply(o) {
     post("flattendone|" + encodeInfo(o));
@@ -367,10 +943,12 @@
       .then(function () { return doc.saveDocument(); })
       .then(function (data) {
         workerSaved = false;
+        readKeys = null;                 // (이 길로 쓴 파일은 곧바로 다시 불러온다: 무엇이 들어갔는지는 적어 두지 않는다)
         return flattenResult().then(function (res) {
           var info = addInfo(res, null) || addInfo({}, null);
-          if (!info.done) {
-            // 박아 넣은 것이 없으면 파일을 건드리지 않는다
+          sigLastInfo = info;
+          if (!info.done && !info.wiped) {
+            // 박아 넣은 것이 없으면 파일을 건드리지 않는다 (파일에 남아 있던 서명의 선 그림을 지웠으면 그것은 저장한다)
             keepDirty();
             flattenReply(info);
             return;
@@ -378,7 +956,7 @@
           // 되돌릴 수 없는 일이므로, 저장 전의 파일을 백업하지 못하면 저장하지 않는다
           return postSave(data, app._docFilename || "document.pdf", "?needbackup=1").then(function (r) {
             if (r && r.ok) {
-              markSaved();
+              markSaved(null);
               flattenReply(info);
               post("reload");
             } else {
@@ -1175,6 +1753,22 @@
     try { var vm = document.getElementById("viewsManager"); return !!(vm && e.target && vm.contains(e.target)); }
     catch (x) { return false; }
   }
+  // 저장하는 중에는 쪽 관리자의 "파일 추가"로 합치기를 시작하지 않는다 (합치기는 문서를 새로 여는 일이라 도는 저장과 섞이면 안 된다.
+  // 뒤에서도 받지 않지만, PDF.js 가 '파일을 기다리는 중'으로 들어가기 전에 여기서 막는다)
+  function mergeRefused(e) {
+    if (!saveActive()) return false;
+    e.preventDefault(); e.stopImmediatePropagation();
+    toast("저장하는 중입니다. 끝난 뒤에 다시 해 주세요", true);
+    return true;
+  }
+  window.addEventListener("click", function (e) {
+    var t = e.target;
+    if (t && t.closest && t.closest("#viewsManagerAddFileButton")) mergeRefused(e);
+  }, true);
+  window.addEventListener("change", function (e) {
+    var t = e.target;
+    if (t && t.id === "viewsManagerAddFilePicker" && mergeRefused(e)) { try { t.value = ""; } catch (x) {} }
+  }, true);
   window.addEventListener("dragover", function (e) {
     if (!hasFiles(e) || insideViewsManager(e)) return;
     e.preventDefault(); e.stopImmediatePropagation();
@@ -1348,6 +1942,7 @@
     saving: "저장하는 중입니다. 끝난 뒤에 다시 해 주세요",
     stale: "문서가 바뀌었습니다. 다시 눌러 주세요",
     structure: "이 쪽은 내용의 짜임 때문에 고칠 수 없습니다",
+    raster: "서명을 넣어 저장한 쪽은 쪽 전체가 그림이라 고칠 수 없습니다",
     parse: "이 쪽의 내용을 읽지 못했습니다",
     signed: "전자서명이 들어 있는 문서는 내용을 고칠 수 없습니다",
     unicode: "글자 정보가 없는 글꼴이라 고칠 수 없습니다 (가리고 쓰기를 써 보세요)",
@@ -1822,7 +2417,8 @@
   async function editValidate(data, pageIndex, numPages) {
     var task = null;
     try {
-      var opts = { data: data.slice(0) };      // 사본을 넘긴다 (넘긴 버퍼는 작업자 쪽으로 옮겨 가 못 쓰게 된다)
+      var opts = apiOptions() || {};           // (뷰어가 문서를 열 때와 같은 설정으로: sigOpen 의 설명 참고)
+      opts.data = data.slice(0);               // 사본을 넘긴다 (넘긴 버퍼는 작업자 쪽으로 옮겨 가 못 쓰게 된다)
       if (editPassword) opts.password = editPassword;
       try {
         var w = app.pdfLoadingTask && app.pdfLoadingTask._worker;
@@ -2141,6 +2737,10 @@
       var wasRotate = rotateSaveNext;
       var wasStruct = structSaveNext && !exportNext;
       var viaWorker = workerSaved;
+      var docThen = a.pdfDocument;        // (파일에 쓰는 사이에 문서가 바뀌면, 아래에서 적어 둔 것을 새 문서의 것으로 삼지 않는다)
+      // 이 데이터를 만든 저장 처리가 저장소에서 읽어 간 것 (저장 처리를 거친 데이터일 때만. 그 저장 처리가 끝난 바로 지금이므로 readKeys 가 그것이다)
+      var readNow = viaWorker ? readKeys : null;
+      if (!viaWorker) readKeys = null;
       // PDF.js는 저장 처리가 실패하면 같은 save() 안에서 원본을 내려받는 쪽으로 넘어온다 (그동안 _saveInProgress 가 켜져 있다)
       var failed = saveFailed && !!a._saveInProgress;
       saveAsNext = false;
@@ -2149,6 +2749,7 @@
       structSaveNext = false;
       workerSaved = false;
       saveFailed = false;
+      if ((failed && !isExport) || editBusy || editReopening || !data) readKeys = null;   // (아래에서 그만둔다: 파일에 쓰지 않는다)
       if (failed && !isExport) {
         toast("저장 실패: 수정한 내용을 PDF에 넣지 못했습니다 (파일은 그대로입니다)", true);
         post("savefailed|" + (filename || ""));
@@ -2178,9 +2779,19 @@
           return bakeBytes(data, extraRects).then(function (b) { return { data: b.data, info: addInfo(fi, b.info) }; });
         })
         .then(function (ready) {
-          return postSave(ready.data, name, query).then(function (res) {
+          // 박아 넣은 결과를 함께 보낸다: 주석으로 남은 것이 있거나 서명을 보호하지 못했으면 호스트가 창으로 알린다 (저장하고 닫는 중이어도 닫기 전에).
+          // retry: 이 문서를 다시 저장하면 박아 넣기를 다시 해 볼 수 있다 (저장한 뒤에 다시 불러오지 않는 평소 저장)
+          var q = query;
+          if (ready.info) {
+            q += (q ? "&" : "?") + "pk=" + encodeURIComponent(encodeInfo(addInfo(ready.info, null)));
+            if (viaWorker && !isExport && !wasRotate && !wasStruct) q += "&retry=1";
+          }
+          return postSave(ready.data, name, q).then(function (res) {
             if (res.ok) {
-              if (!isExport) markSaved();
+              if (!isExport) {
+                if (a.pdfDocument === docThen) markSaved(readNow);
+                else { dirty = null; recomputeDirty(); }   // (쓰는 사이에 문서가 바뀌었다: 새 문서의 표시는 건드리지 않고, 호스트가 '수정 없음'으로 돌려 둔 것만 지금 상태로 다시 알린다)
+              }
               reportSaved(wasRotate ? "회전을 저장했습니다" : "저장됨: " + res.name, ready.info);
               if (wasRotate) post("reload");
               else if (wasStruct) {
@@ -2195,7 +2806,10 @@
           });
         })
         .catch(function (err) { toast("저장 실패: " + err, true); })
-        .then(function () { savePosting--; });
+        .then(function () {
+          savePosting--;
+          if (readNow && readKeys === readNow) readKeys = null;   // (파일에 쓰지 못했거나 내보내기였다: 적어 둔 것은 쓸모가 없다)
+        });
     };
 
     // 저장과 글자 고치기가 서로 끼어들지 않게 한다: 저장을 시작하기 전에 열려 있는 입력 상자를 적용하고, 고치는 중이면 끝나기를 기다린다.
@@ -2205,7 +2819,29 @@
       if (typeof orig !== "function") return;
       a[name] = function () {
         var self = this, args = arguments;
-        return editSettle().then(function (ok) {
+        // 같은 저장의 안쪽에서 불린 것인지: 감싼 함수가 원래 함수를 부르는 바로 그 자리에서 불렸거나(downloadOrSave → save·download·onSavePages),
+        // 저장 처리가 실패해 PDF.js 가 원본을 내려받는 쪽으로 넘어온 것(save → download)이다
+        var inner = chainSync > 0 || (name === "download" && saveFailed && !!a._saveInProgress);
+        // 밖에서 새로 시작하는 저장: 다른 저장이 돌고 있으면(만든 데이터를 파일에 쓰는 중이어도) 시작하지 않는다.
+        // PDF.js 는 저장 처리가 도는 동안만 새 저장을 막고 파일에 쓰는 동안은 막지 않는다. 그 사이에 Ctrl+S 를 한 번 더 누르면 두 저장이 겹쳐,
+        // "수정됨" 표시와 다음 데이터에 쓸 표시(다른 이름으로·내보내기)가 서로의 것으로 쓰인다.
+        // 쪽에서 시킨 저장(Ctrl+S·도구 줄)은 호스트에 알리지 않는다: 호스트가 기다리는 것이 있다면 도는 저장의 결과다.
+        // 프로그램이 시킨 저장은 saveBlocked 가 먼저 거르지만, 입력 상자를 적용하느라 기다리는 사이에 다른 일(고른 쪽 내보내기)이 시작되면
+        // 여기서 걸린다 → 호스트는 이 저장이 끝나기를 기다리고 있을 수 있으므로(저장하고 닫기) 하지 않았다고 알린다
+        var fromHost = hostAsked;
+        hostAsked = false;
+        var busy = function () {
+          if (inner || !saveActive()) return false;
+          toast("저장하는 중입니다. 끝난 뒤에 다시 해 주세요", true);
+          if (fromHost) post("savefailed|" + (a._docFilename || ""));
+          return true;
+        };
+        if (busy()) return Promise.resolve(undefined);
+        var settle = editSettle();
+        // (자체 시험: 저장을 시작하기 전에 잠깐 붙든다 — 열려 있는 입력 상자를 적용하느라 기다리는 사이를 흉내 낸다)
+        var hold = sigTest().beforeSave;
+        if (typeof hold === "function") settle = settle.then(function (ok) { return Promise.resolve(hold()).then(function () { return ok; }); });
+        return settle.then(function (ok) {
           if (ok !== true) {
             // 입력 상자를 적용하지 못했거나, 고친 문서를 다시 여는 중이다: 저장하지 않는다
             saveAsNext = false;
@@ -2218,17 +2854,22 @@
             }
             return undefined;
           }
+          if (busy()) return undefined;                           // (입력 상자를 적용하는 사이에 다른 저장이 시작됐다)
           if (name === "onSavePages") structSaveNext = true;      // 쪽을 지우거나 옮긴 것을 저장하는 길
           saveDepth++;
-          return Promise.resolve()
-            .then(function () { return orig.apply(self, args); })
-            .then(function (v) { saveDepth--; return v; }, function (e) { saveDepth--; throw e; });
+          var p;
+          chainSync++;
+          try { p = orig.apply(self, args); }
+          catch (e) { p = Promise.reject(e); }
+          finally { chainSync--; }
+          return Promise.resolve(p).then(function (v) { saveDepth--; return v; }, function (e) { saveDepth--; throw e; });
         });
       };
     });
 
     // 페이지 관리자의 "선택한 페이지 내보내기"는 현재 파일을 덮어쓰면 안 되므로 표시해 둔다
-    a.eventBus.on("saveextractedpages", function () { exportNext = true; });
+    // (PDF.js 의 듣개가 먼저 불려 쪽을 뽑기 시작한다. 그것을 받지 않았으면(저장하는 중) 표시도 세우지 않는다: 세워 두면 도는 저장의 데이터가 내보내기로 쓰인다)
+    a.eventBus.on("saveextractedpages", function () { if (!extractRefused) exportNext = true; });
 
     // 주석 수정 감지: PDF.js가 annotationStorage에 심어 둔 콜백을 감싼다
     function wrapStorage() {
@@ -2240,24 +2881,108 @@
       if (typeof st.onSetModified !== "function") return false;
       var os = st.onSetModified, orr = st.onResetModified;
       st.__hostWrapped = true;
-      st.onSetModified = function () { try { os.apply(this, arguments); } catch (e) {} annDirty = true; recomputeDirty(); };
-      st.onResetModified = function () { try { if (orr) orr.apply(this, arguments); } catch (e) {} annDirty = false; recomputeDirty(); };
+      st.onSetModified = function () {
+        try { os.apply(this, arguments); } catch (e) {}
+        annDirty = true;
+        if (saveActive()) annLate = true;     // 저장이 도는 중에 바뀌었다 (저장이 주석을 읽어 가기 전이면 그때 다시 내린다)
+        recomputeDirty();
+      };
+      st.onResetModified = function () {
+        try { if (orr) orr.apply(this, arguments); } catch (e) {}
+        // PDF.js 는 저장 처리가 한 번 끝날 때마다 "수정 없음"으로 돌린다. 그때는 아직 파일에 쓰기 전이고, 서명한 쪽을 그림으로
+        // 바꾸는 저장은 저장 처리를 두 번 넘게 돌린다 → 저장 처리가 도는 동안의 것은 받지 않는다 (파일에 쓴 뒤 markSaved 가 내린다)
+        if (saveRunning > 0) return;
+        // 저장이 아닌데 "수정 없음"으로 돌아오는 것은 세 가지다:
+        //   ① 문서를 닫는 중이다 → 내린다
+        //   ② 인쇄가 끝났다 (PDF.js 가 그렇게 한다) → 저장하지 않은 서명·주석은 그대로 있으므로 "수정됨"을 내리지 않는다
+        //   ③ 넣은 것을 모두 지워(되돌려) 저장소가 비었다 → 파일에 쓴 것이 없으면 저장할 것이 없다 (annEmptied)
+        var left = 0, closing = false;
+        try { left = st.size | 0; } catch (e) {}
+        try { closing = !!(doc._transport && doc._transport.destroyed); } catch (e) {}
+        if (closing) { annDirty = false; annLate = false; recomputeDirty(); return; }
+        if (left > 0) return;
+        annEmptied();
+      };
+      // 저장소에서 하나가 빠질 때: 파일에 쓴 것이면 화면이 파일과 달라졌다(annRemoved).
+      // 그리고 PDF.js 는 저장소가 비면 "수정 없음"으로 돌리지만, 이미 "수정 없음"인 동안에는(인쇄가 끝난 뒤, 저장한 뒤가 그렇다)
+      // 알리지 않는다 → 비었으면 여기서도 위의 ③과 똑같이 한다
+      var origRemove = st.remove;
+      if (typeof origRemove === "function") {
+        st.remove = function (key) {
+          var had = false;
+          try { had = st.has(key); } catch (e) {}
+          var r = origRemove.apply(this, arguments);
+          try {
+            if (a.pdfDocument === doc) {         // (닫힌 문서의 저장소에서 오는 것은 지금 문서와 상관없다)
+              if (had) annRemoved(key);
+              if (saveRunning === 0 && (st.size | 0) === 0) annEmptied();
+            }
+          } catch (e) {}
+          return r;
+        };
+      }
+      // 저장 처리가 읽어 갈 때 저장소에 있던 것을 모두 적어 둔다: 저장 처리에 넘어가는 것(s.map 에 든 것 → 파일에 쓰인다)과,
+      // 손대지 않아 넘어가지 않는 원래 주석의 편집기까지 (readCapture 는 저장 처리가 읽는 그 순간에만 켜진다)
+      try {
+        var sd = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(st), "serializable");
+        if (sd && typeof sd.get === "function") {
+          Object.defineProperty(st, "serializable", {
+            configurable: true,
+            get: function () {
+              var s = sd.get.call(this);
+              if (readCapture && readKeys && a.pdfDocument === doc) {
+                try {
+                  var map = s && s.map, it = st[Symbol.iterator]();
+                  for (var en = it.next(); !en.done; en = it.next()) {
+                    readKeys[en.value[0]] = annSeen(en.value[1], !!(map && map.has(en.value[0])));
+                  }
+                } catch (e) {}
+              }
+              return s;
+            }
+          });
+        }
+      } catch (e) {}
       return true;
     }
     ["documentloaded", "pagesinit", "pagesloaded", "annotationeditoruimanager"].forEach(function (ev) {
       a.eventBus.on(ev, function () { wrapStorage(); });
     });
     // 합치기: 지금 저장소에 있는 서명·그림은 합친 문서에 주석으로 들어간다 → 자리를 기억해 두었다가 저장할 때 박아 넣는다
-    a.eventBus.on("saveandload", function () { carryNext = carriedRects.concat(pendingStampRects()); });
+    a.eventBus.on("saveandload", function () {
+      if (extractRefused) {
+        // 받지 않은 합치기(저장하는 중이었다): 쪽 관리 줄이 '파일을 기다리는 중'으로 남지 않게, 그 줄의 닫기 단추가 하는 일을 시킨다
+        try { var wc = document.getElementById("viewsManagerStatusWaitingCloseButton"); if (wc) wc.click(); } catch (e) {}
+        return;
+      }
+      carryNext = carriedRects.concat(pendingStampRects());
+    });
     a.eventBus.on("documentloaded", function () {
       carriedRects = carryNext || [];
       carryNext = null;
       setFlattenDefault();
       annDirty = false;
+      annLate = false;
+      savedKeys = Object.create(null);
+      savedCount = 0;
+      savedSeen = 0;
+      readKeys = null;
       savedStruct = "";
       recomputeDirty(); // 합치기 뒤 다시 불러온 문서는 _mergedDocumentNeedsSaving 때문에 수정 상태가 된다
       var tries = 0;
       (function retry() { if (!wrapStorage() && tries++ < 40) setTimeout(retry, 250); })();
+    });
+    // 파일에 쓴 서명·주석을 옮기거나 크기를 바꾼 것, 원래 있던 주석을 지우거나 고친 것은 PDF.js 가 알려 주지 않는다 → 마우스 단추나 글쇠를 뗄 때마다 살핀다
+    // (저장할 때 저장소에 있던 것이 있거나 저장이 도는 동안에만 일을 한다. 조금 뒤에 한 번 더 보는 것은, 누른 것이 한 박자 늦게 반영되는 경우를 위해서다.
+    //  pointercancel: 손가락으로 끌다 끝난 경우. change: 색 고르는 창처럼 쪽 밖에서 고른 값이 들어온 경우)
+    var movedSoon = 0, movedLater = 0;
+    ["pointerup", "pointercancel", "keyup", "click", "change"].forEach(function (ev) {
+      window.addEventListener(ev, function () {
+        if (!savedSeen && !saveActive()) return;
+        if (!movedSoon) movedSoon = setTimeout(function () { movedSoon = 0; annMovedCheck(); }, 0);
+        clearTimeout(movedLater);
+        movedLater = setTimeout(function () { movedLater = 0; annMovedCheck(); }, 300);
+      }, true);
     });
     // 페이지 삭제·순서 바꾸기·합치기 등 구조 변경
     a.eventBus.on("pagesedited", function () { setTimeout(recomputeDirty, 0); });

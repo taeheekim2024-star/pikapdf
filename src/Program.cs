@@ -153,7 +153,7 @@ namespace PdfViewerApp
     class MainForm : Form
     {
         public const string AppName = "PDF 뷰어";
-        public const string AppVersion = "1.4.1";
+        public const string AppVersion = "1.4.2";
         public static readonly string BaseDir = AppDomain.CurrentDomain.BaseDirectory;
         // 설정·최근 문서·백업·브라우저 프로필이 놓이는 폴더. 자체 시험 때는 결과 폴더 안으로 바꾼다 (Program.Main)
         public static string DataDir = Path.Combine(
@@ -929,23 +929,37 @@ namespace PdfViewerApp
             else if (r.Blocked > 0) sb.Append("박아 넣지 않았습니다.");
             else if (r.Skipped == 0 && r.Failed == 0) sb.Append("박아 넣을 것이 없습니다.");
             else sb.Append("박아 넣은 것이 없습니다.");
+            if (r.SigRaster > 0) sb.Append("\n서명이 있는 " + r.SigRaster + "쪽은 서명만 떼어 낼 수 없게 쪽 전체를 그림으로 바꿨습니다.");
+            if (r.Done == 0 && r.Wiped > 0) sb.Append("\n파일에 남아 있던 서명의 선 그림 " + r.Wiped + "개는 지우고 저장했습니다.");
             string why = r.ReasonLines();
             if (why.Length > 0) sb.Append("\n\n다음은 박아 넣지 않고 주석으로 그대로 두었습니다.\n" + why);
+            string leak = r.ProtectLines();
+            if (leak.Length > 0) sb.Append("\n\n서명을 떼어 낼 수 없게 만들지 못했습니다.\n" + leak + "\n\n이 파일에서는 다른 프로그램으로 서명만 따로 떼어 낼 수 있습니다.");
             Info(sb.ToString());
         }
 
-        // 평소 저장에서 새로 넣은 서명·그림 가운데 박아 넣지 못한 것이 있을 때 (문서마다 한 번만 창으로 알리고, 그 뒤로는 화면 아래 알림만)
-        public void OnFlattenNote(DocTab doc, string arg)
+        // 평소 저장에서 새로 넣은 서명·그림 가운데 박아 넣지 못한 것이 있거나, 서명을 떼어 낼 수 없게 만들지 못했을 때 (저장을 받은 DocTab.HandleSave 가 부른다).
+        // 주석으로 남은 것은 문서마다 같은 사유로는 한 번만 창으로 알리고(그 뒤로는 화면 아래 알림만), 서명을 보호하지 못한 것은 그때마다 알린다.
+        // canRetry: 다시 저장하면 다시 해 볼 수 있다 / keptOpen: 저장하고 닫으려던 탭을 닫지 않고 두었다
+        public void OnFlattenNote(DocTab doc, FlattenOutcome r, bool canRetry, bool keptOpen)
         {
-            FlattenOutcome r = FlattenOutcome.Parse(arg);
-            SelftestLog("FLATTEN note " + r.Summary());
+            SelftestLog("FLATTEN note " + r.Summary() + " retry=" + canRetry + " keptOpen=" + keptOpen);
             string why = r.ReasonLines();
-            if (why.Length == 0) return;
+            string leak = r.ProtectLines();
             string key = (doc.DocPath ?? "") + "|" + why;
-            if (doc.FlattenNoteShown == key) return;
-            doc.FlattenNoteShown = key;
-            Info("저장은 했지만, 새로 넣은 서명·그림 가운데 박아 넣지 못해 주석으로 남은 것이 있습니다.\n" + why +
-                 "\n\n주석으로 남은 것은 다른 프로그램에서 따로 집어 옮기거나 복사할 수 있습니다.");
+            bool whyNew = why.Length > 0 && doc.FlattenNoteShown != key;
+            if (why.Length > 0) doc.FlattenNoteShown = key;
+            doc.FlattenLeakShown = leak;
+            if (!whyNew && leak.Length == 0) return;
+            var sb = new StringBuilder();
+            if (whyNew)
+                sb.Append("저장은 했지만, 새로 넣은 서명·그림 가운데 박아 넣지 못해 주석으로 남은 것이 있습니다.\n" + why +
+                          "\n\n주석으로 남은 것은 다른 프로그램에서 따로 집어 옮기거나 복사할 수 있습니다.");
+            if (leak.Length > 0)
+                sb.Append((sb.Length > 0 ? "\n\n" : "") + "저장은 했지만, 서명을 떼어 낼 수 없게 만들지 못했습니다.\n" + leak +
+                          "\n\n이 파일에서는 다른 프로그램으로 서명만 따로 떼어 낼 수 있습니다." +
+                          (canRetry ? "\n다시 저장하면(Ctrl+S) 한 번 더 시도합니다." + (keptOpen ? " 그래서 탭을 닫지 않았습니다." : "") : ""));
+            Info(sb.ToString());
         }
 
         async void ToolCompress()
@@ -1341,6 +1355,24 @@ namespace PdfViewerApp
             {
                 bool only = await SelftestInkTool(doc.DocPath, dir);
                 SelftestLog("TOOLS " + (only ? "OK" : "FAIL") + " (ink only)");
+                return only;
+            }
+            // only-sig.txt 가 있으면 서명 시험만 한다 (서명 도구, 서명한 쪽을 그림으로 저장하는 길)
+            if (File.Exists(Path.Combine(dir, "only-sig.txt")))
+            {
+                bool only = true;
+                try
+                {
+                    // (서명 도구 시험은 1쪽이 돌려져 있는 문서에서 한다 — 전체 시험에서는 아래의 회전 저장 시험이 그렇게 해 둔다)
+                    doc.ReadyTcs = new TaskCompletionSource<bool>();
+                    doc.Rotate(new List<int> { 1 }, 90);
+                    await WithTimeout(doc.ReadyTcs.Task, 30000);
+                    await Task.Delay(800);
+                }
+                catch (Exception ex) { SelftestLog("TOOL rotate FAILED " + ex.Message); only = false; }
+                if (!await SelftestSignatureTool(doc.DocPath, dir)) only = false;
+                if (!await SelftestSigRaster(doc.DocPath, dir)) only = false;
+                SelftestLog("TOOLS " + (only ? "OK" : "FAIL") + " (signature only)");
                 return only;
             }
             try
@@ -2845,6 +2877,7 @@ namespace PdfViewerApp
                 tab = null;
 
                 if (!await SelftestSignatureTool(source, dir)) ok = false;
+                if (!await SelftestSigRaster(source, dir)) ok = false;
                 if (!await SelftestEditTool(source, dir)) ok = false;
                 if (!await SelftestInkTool(source, dir)) ok = false;
                 if (!await SelftestFlattenExtra()) ok = false;
@@ -3146,6 +3179,48 @@ namespace PdfViewerApp
     post('mods=' + mods() + ';entries=' + st.size);");
         }
 
+        // 화면 배율을 바꿨다가 되돌린다. 바꿀 때마다 마우스 단추·글쇠를 뗀 것으로 알리고 "수정됨"인지 본다.
+        // box: 서명 편집기의 상자가 배율에 따라 달라진 정도(pt) / lines: 여백을 뺀 상자(파일에 쓰이는 선의 상자)가 달라진 정도(pt) — 뒤의 것은 그대로여야 한다
+        static string SignatureZoomJs()
+        {
+            return SigJs(@"
+    var v = app.pdfViewer, keep = v.currentScaleValue, s0 = v.currentScale, ed = null;
+    for (const pair of st) if (pair[1] && typeof pair[1].serializeDraw === 'function') ed = pair[1];
+    if (!ed) throw new Error('no signature editor in the document');
+    function touch() {
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Shift', bubbles: true }));
+    }
+    function far(a, b) { var m = 0; for (var i = 0; i < 4; i++) m = Math.max(m, Math.abs(a[i] - b[i])); return m; }
+    var box0 = ed.getRect(0, 0), lines0 = ed.serializeDraw(false).rect, seen = [], box = 0, lines = 0;
+    var steps = [s0 * 1.6, s0 * 0.5, keep];
+    for (var i = 0; i < steps.length; i++) {
+      if (typeof steps[i] === 'number') v.currentScale = steps[i]; else v.currentScaleValue = steps[i];
+      await wait(900);
+      touch();
+      await wait(450);
+      seen.push(!!window.__hostDirty);
+      box = Math.max(box, far(box0, ed.getRect(0, 0)));
+      lines = Math.max(lines, far(lines0, ed.serializeDraw(false).rect));
+    }
+    post('dirty=' + seen.join('/') + ';box=' + box.toFixed(3) + ';lines=' + lines.toFixed(3) + ';scale=' + s0.toFixed(3) + '/' + v.currentScale.toFixed(3));");
+        }
+
+        // 문서에 든 서명 하나를 보기 영역 가운데로 데려와, 그 가운데의 창 좌표(x, y)와 쪽 좌표(pdf)를 돌려준다
+        static string SignatureWhereJs()
+        {
+            return SigJs(@"
+    var ed = null;
+    for (const pair of st) if (pair[1] && typeof pair[1].serializeDraw === 'function') ed = pair[1];
+    if (!ed) throw new Error('no signature editor in the document');
+    if (app.page !== ed.pageIndex + 1) app.page = ed.pageIndex + 1;
+    if (!(await until(function () { return sigs().length === 1; }, 6000))) throw new Error('expected one signature on screen, found ' + sigs().length);
+    sigs()[0].scrollIntoView({ block: 'center' });
+    await wait(600);
+    var m = mid(sigs()[0]), r = ed.serializeDraw(false).rect;
+    post('x=' + Math.round(m[0]) + ';y=' + Math.round(m[1]) + ';pdf=' + ((r[0] + r[2]) / 2).toFixed(1) + ',' + ((r[1] + r[3]) / 2).toFixed(1));");
+        }
+
         // 임시 서명이 보기 영역 맨 위 가장자리에 걸쳐 만들어져도 화면이 굴러가지 않는다
         static string SignatureEdgeJs()
         {
@@ -3220,6 +3295,1104 @@ namespace PdfViewerApp
 })();";
         }
 
+        // ---------- 자체 시험: 서명한 쪽은 그림으로 ----------
+
+        static int CountOf(string s, string needle)
+        {
+            int n = 0;
+            for (int i = s.IndexOf(needle, StringComparison.Ordinal); i >= 0; i = s.IndexOf(needle, i + needle.Length, StringComparison.Ordinal)) n++;
+            return n;
+        }
+
+        // 저장된 파일의 바이트에서 센다 —
+        //   raster: 쪽 전체를 그림으로 바꾼 표시 / sigStreams: 서명 표시(/PkSig)가 붙은 스트림 객체(= 꺼낼 수 있는 서명의 선 그림) / sigMarks: 서명 표시 전부
+        //   vector: 선 그림으로 박은 자리(/PkF1 Do) / dct: JPEG 스트림 / wipedObjs: 빈 객체로 덮어쓴 자리
+        //   paths: 자체 시험이 심는 서명의 선 그림(사각 윤곽)이 든 스트림 수 — 표시가 없는 객체에 들어 있어도, 압축돼 있어도 센다
+        static int sigUnmarkedPaths;   // 서명 표시도 박은 자리도 없는데 서명의 선 그림이 나온 파일 수 (있으면 안 된다)
+        static string SigFileFacts(string path)
+        {
+            string s = Encoding.GetEncoding(28591).GetString(File.ReadAllBytes(path));
+            int paths = SigPathCount(s);
+            if (paths > 0 && CountOf(s, "/PkSig") == 0 && CountOf(s, "/PkF1 Do") == 0)
+            {
+                sigUnmarkedPaths++;
+                Program.Log("selftest: signature drawing without a mark in " + path);
+            }
+            int streams = 0;
+            for (int i = s.IndexOf("/PkSig", StringComparison.Ordinal); i >= 0; i = s.IndexOf("/PkSig", i + 6, StringComparison.Ordinal))
+            {
+                int start = s.LastIndexOf(" obj", i, StringComparison.Ordinal);
+                int end = s.IndexOf("endobj", i, StringComparison.Ordinal);
+                if (start < 0 || end < 0) continue;
+                if (s.IndexOf("stream", start, end - start, StringComparison.Ordinal) >= 0) streams++;
+            }
+            int wiped = System.Text.RegularExpressions.Regex.Matches(s, "[0-9]+ [0-9]+ obj\nnull *\nendobj").Count;
+            return "raster=" + CountOf(s, "%PkRaster") + ";sigStreams=" + streams + ";sigMarks=" + CountOf(s, "/PkSig") + ";vector=" + CountOf(s, "/PkF1 Do") +
+                   ";dct=" + CountOf(s, "/DCTDecode") + ";wipedObjs=" + wiped + ";paths=" + paths + ";gray=" + CountOf(s, "/DeviceGray");
+        }
+
+        // 파일 안의 모든 스트림에서(압축된 것은 풀어서) 자체 시험이 심는 서명의 선 그림을 센다: "x y m / x y l / x y l / x y l / F" (사각 윤곽을 채운 것)
+        static int SigPathCount(string s)
+        {
+            var rx = new System.Text.RegularExpressions.Regex("[0-9.]+ [0-9.]+ m\n[0-9.]+ [0-9.]+ l\n[0-9.]+ [0-9.]+ l\n[0-9.]+ [0-9.]+ l\nF");
+            int n = 0, i = 0;
+            while (true)
+            {
+                int st = s.IndexOf("stream", i, StringComparison.Ordinal);
+                if (st < 0) break;
+                if (st >= 3 && string.CompareOrdinal(s, st - 3, "end", 0, 3) == 0) { i = st + 6; continue; }   // "endstream" 의 뒷부분
+                int begin = st + 6;
+                if (begin < s.Length && s[begin] == '\r') begin++;
+                if (begin < s.Length && s[begin] == '\n') begin++;
+                int end = s.IndexOf("endstream", begin, StringComparison.Ordinal);
+                if (end < 0) break;
+                string body = s.Substring(begin, end - begin);
+                if (rx.IsMatch(body)) n++;
+                else
+                {
+                    string plain = SigInflate(body);
+                    if (plain != null && rx.IsMatch(plain)) n++;
+                }
+                i = end + 9;
+            }
+            return n;
+        }
+
+        // Flate 로 압축된 스트림을 푼다 (압축된 것이 아니거나 풀지 못하면 null)
+        static string SigInflate(string latin1)
+        {
+            try
+            {
+                byte[] raw = Encoding.GetEncoding(28591).GetBytes(latin1);
+                if (raw.Length < 3 || (raw[0] & 0x0f) != 8) return null;
+                using (var src = new MemoryStream(raw, 2, raw.Length - 2))   // (zlib 머리 2바이트 뒤가 deflate 데이터)
+                using (var inf = new System.IO.Compression.DeflateStream(src, System.IO.Compression.CompressionMode.Decompress))
+                using (var dst = new MemoryStream())
+                {
+                    byte[] buf = new byte[65536];
+                    int got;
+                    while ((got = inf.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        dst.Write(buf, 0, got);
+                        if (dst.Length > 96L * 1024 * 1024) break;
+                    }
+                    return Encoding.GetEncoding(28591).GetString(dst.ToArray());
+                }
+            }
+            catch { return null; }
+        }
+
+        // 방금 끝난 저장에서 뷰어가 알려 주는 박아 넣기 결과와, 그림으로 바꾼 쪽을 확인하며 잰 차이
+        const string SigInfoJs = @"
+(function () {
+  var i = window.__pkSig.last(), d = window.__pkSig.diff();
+  chrome.webview.postMessage('testresult|done=' + (i.done | 0) + ';skipped=' + (i.skipped | 0) + ';sigDone=' + (i.sigDone | 0) + ';sigRaster=' + (i.sigRaster | 0) +
+    ';sigVector=' + (i.sigVector | 0) + ';wiped=' + (i.wiped | 0) + ';wipeFailed=' + (i.wipeFailed | 0) +
+    ';mean=' + (d.mean == null ? '' : d.mean.toFixed(3)) + ';max=' + (d.max == null ? '' : d.max.toFixed(2)) + ';dirty=' + !!window.__hostDirty +
+    ';switches=' + window.__pkSig.switches());
+})();";
+
+        // 1쪽을 주석 없이 그렸을 때 검은 화소의 수 (글자가 그려졌는지; 시험 서명·그림의 빨강·파랑은 세지 않는다)
+        const string SigDarkJs = @"
+(async function () {
+  try {
+    var page = await window.PDFViewerApplication.pdfDocument.getPage(1);
+    var vp = page.getViewport({ scale: 1 });
+    var c = document.createElement('canvas');
+    c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+    var ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, c.width, c.height);
+    await page.render({ canvasContext: ctx, viewport: vp, annotationMode: 0 }).promise;
+    var d = ctx.getImageData(0, 0, c.width, c.height).data, n = 0;
+    for (var i = 0; i < d.length; i += 4) if (d[i] < 110 && d[i + 1] < 110 && d[i + 2] < 110) n++;
+    chrome.webview.postMessage('testresult|dark=' + n);
+  } catch (e) { chrome.webview.postMessage('testresult|error:' + e); }
+})();";
+
+        // 방금 끝난 저장에서 서명한 쪽을 그림으로 바꾸지 못한 까닭(없으면 빈 글)과, 박기 전의 쪽을 따로 그려 견준 횟수
+        const string SigWhyJs = @"
+(function () {
+  chrome.webview.postMessage('testresult|why=' + String(window.__pkSig.why() || '').replace(/;/g, ',') + ';unbaked=' + window.__pkSig.unbaked());
+})();";
+
+        // 저장소에 값으로 든 시험 서명을 100pt 아래로 옮기고(자리와 선을 함께), 글쇠를 뗀 것으로 알린다 (뷰어에서 서명을 옮긴 뒤와 같은 상태)
+        const string SigMoveRawJs = @"
+(function () {
+  var st = window.PDFViewerApplication.pdfDocument.annotationStorage;
+  var v = st.getRawValue('pdfjs_internal_editor_9001'), N = NaN, x = 100, y = 400, w = 100, h = 40;
+  v.rect = [x, y, x + w, y + h];
+  v.lines = [[N, N, N, N, x, y, N, N, N, N, x + w, y, N, N, N, N, x + w, y + h, N, N, N, N, x, y + h]];
+  window.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowDown', bubbles: true }));
+})();";
+
+        // 글꼴이 들어 있지 않은 한글 문서 한 쪽. 글꼴은 미리 정해진 글자 대응표(UniKS-UCS2-H)를 쓴다: 뷰어는 대응표 파일(cmaps)을 읽어야 이 글자를 그린다
+        static byte[] SigCmapPdf()
+        {
+            string content = "BT /F1 48 Tf 80 700 Td <D55CAE00D14CC2A4D2B8> Tj ET\nBT /F1 48 Tf 80 640 Td <BB38C11CC758AE00C790> Tj ET\n";
+            var objs = new List<string>();
+            objs.Add("<< /Type /Catalog /Pages 2 0 R >>");
+            objs.Add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+            objs.Add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 7 0 R >>");
+            objs.Add("<< /Type /Font /Subtype /Type0 /BaseFont /HYGoThic-Medium /Encoding /UniKS-UCS2-H /DescendantFonts [5 0 R] >>");
+            objs.Add("<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HYGoThic-Medium /CIDSystemInfo << /Registry (Adobe) /Ordering (Korea1) /Supplement 1 >> /FontDescriptor 6 0 R /DW 1000 >>");
+            objs.Add("<< /Type /FontDescriptor /FontName /HYGoThic-Medium /Flags 6 /FontBBox [-6 -145 1003 880] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 880 /StemV 93 >>");
+            objs.Add("<< /Length " + content.Length + " >>\nstream\n" + content + "endstream");
+            return PdfFromObjects(objs);
+        }
+
+        // 색이 옅게 도는 쪽 한 장: 바탕이 빨강 250 · 초록 248 · 파랑 248 이고 검은 사각형이 하나 있다.
+        // 회색에 가까워(세 색이 2 안에서만 다르다) 뷰어가 회색 한 가지 그림으로 줄일 수 있는 쪽이다 (색이 살짝 도는 스캔이 이렇다)
+        static byte[] SigTintPdf()
+        {
+            string content = "0.9804 0.9725 0.9725 rg 0 0 595 842 re f\n0 g 80 700 200 40 re f\n";
+            var objs = new List<string>();
+            objs.Add("<< /Type /Catalog /Pages 2 0 R >>");
+            objs.Add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+            objs.Add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << >> /Contents 4 0 R >>");
+            objs.Add("<< /Length " + content.Length + " >>\nstream\n" + content + "endstream");
+            return PdfFromObjects(objs);
+        }
+
+        // 객체들(1번부터 차례로, 1번이 Catalog)로 PDF 바이트를 만든다
+        static byte[] PdfFromObjects(List<string> objs)
+        {
+            var sb = new StringBuilder("%PDF-1.4\n");
+            var offsets = new List<int>();
+            for (int i = 0; i < objs.Count; i++)
+            {
+                offsets.Add(sb.Length);
+                sb.Append((i + 1) + " 0 obj\n" + objs[i] + "\nendobj\n");
+            }
+            int xref = sb.Length;
+            sb.Append("xref\n0 " + (objs.Count + 1) + "\n0000000000 65535 f \n");
+            foreach (int off in offsets) sb.Append(off.ToString("0000000000") + " 00000 n \n");
+            sb.Append("trailer\n<< /Size " + (objs.Count + 1) + " /Root 1 0 R >>\nstartxref\n" + xref + "\n%%EOF\n");
+            return Encoding.ASCII.GetBytes(sb.ToString());
+        }
+
+        // 1쪽에 검은 서명 하나만 "방금 넣은 것"으로 심는다 (FlattenSeedJs 의 빨간 서명·파란 그림과 달리, 쪽에 색을 더하지 않는다)
+        const string SigSeedBlackJs = @"
+(function () {
+  try {
+    var st = window.PDFViewerApplication.pdfDocument.annotationStorage, T = globalThis.pdfjsLib.AnnotationEditorType;
+    var x = 100, y = 500, w = 100, h = 40, N = NaN;
+    st.setValue('pdfjs_internal_editor_9001', {
+      annotationType: T.SIGNATURE, isSignature: true, areContours: true, color: [0, 0, 0], thickness: 0,
+      pageIndex: 0, rect: [x, y, x + w, y + h], rotation: 0, structTreeParentId: null,
+      lines: [[N, N, N, N, x, y, N, N, N, N, x + w, y, N, N, N, N, x + w, y + h, N, N, N, N, x, y + h]],
+      accessibilityData: { type: 'Figure', alt: 'test signature' }
+    });
+    chrome.webview.postMessage('testresult|seeded=' + st.size);
+  } catch (e) { chrome.webview.postMessage('testresult|error:' + e); }
+})();";
+
+        // 저장이 도는 사이에 저장을 한 번 더 시키고 고른 쪽 내보내기와 합치기도 시킨다 — (가) 쪽을 그림으로 바꾸는 중에, (나) 만든 데이터를 파일에 쓰는 중에.
+        // (나)는 첫 저장의 보내기를 잠깐 붙들어 두고 그 사이에 한다: PDF.js 는 이때 새 저장을 막지 않는다.
+        // 합치기는 PDF.js 가 하는 대로 쪽 관리 줄을 '파일을 기다리는 중'으로 바꿔 놓고 시킨다 (받지 않았으면 그 줄이 그대로 남지 않아야 한다)
+        const string SigBusyJs = @"
+(function () {
+  var app = window.PDFViewerApplication, b = window.__pkBusy = { posts: 0, during: '', writing: '', inProgress: '', waiting: '', picked: '' };
+  var data = { pageInfos: [{ document: null, includePages: [0], pageIndices: [0] }], copyLevels: null };
+  var others = function () {
+    var bar = document.getElementById('viewsManagerStatusWaiting');
+    // 쪽 관리자의 '파일 추가'로 파일을 골랐다: 저장하는 중에는 합치기를 시작하지도 않는다 ('파일을 기다리는 중' 줄이 뜨지 않는다)
+    try {
+      var picker = document.getElementById('viewsManagerAddFilePicker'), dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array([37, 80, 68, 70, 45])], 'x.pdf', { type: 'application/pdf' }));
+      picker.files = dt.files;
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+      b.picked += (bar ? String(!bar.classList.contains('hidden')) : 'none') + '/';
+    } catch (e) { b.picked += 'error:' + e + '/'; }
+    app.eventBus.dispatch('saveextractedpages', { source: window, data: data });
+    if (bar) bar.classList.remove('hidden');
+    app.eventBus.dispatch('saveandload', { source: window, data: data });
+    b.waiting += (bar ? String(!bar.classList.contains('hidden')) : 'none') + '/';
+  };
+  window.__pkSig.test = { between: async function () {
+    try {
+      others();
+      await app.downloadOrSave();
+      b.during = 'returned';
+    } catch (e) { b.during = 'error:' + e; }
+  } };
+  var realFetch = window.fetch;
+  window.fetch = function (url) {
+    if (String(url).indexOf('/save/') < 0) return realFetch.apply(this, arguments);
+    b.posts++;
+    var self = this, args = arguments;
+    if (b.posts > 1) return realFetch.apply(self, args);
+    return new Promise(function (r) { setTimeout(r, 100); }).then(function () {
+      b.inProgress = String(!!app._saveInProgress);
+      others();
+      return app.downloadOrSave();
+    }).then(function () { b.writing = 'returned'; }, function (e) { b.writing = 'error:' + e; })
+      .then(function () { return new Promise(function (r) { setTimeout(r, 300); }); })
+      .then(function () { return realFetch.apply(self, args); });
+  };
+  chrome.webview.postMessage('testresult|armed');
+})();";
+
+        const string SigBusyStateJs = @"
+(function () {
+  var b = window.__pkBusy || {};
+  chrome.webview.postMessage('testresult|posts=' + b.posts + ';during=' + b.during + ';writing=' + b.writing + ';inProgress=' + b.inProgress +
+    ';waiting=' + b.waiting + ';picked=' + b.picked + ';dirty=' + !!window.__hostDirty + ';pages=' + window.PDFViewerApplication.pagesCount);
+})();";
+
+        // 1쪽을 다른 파일로 내보내게 한다 (쪽 관리자의 '선택한 페이지 내보내기'가 하는 일)
+        const string SigExportOneJs = "window.PDFViewerApplication.eventBus.dispatch('saveextractedpages', { source: window, data: { pageInfos: [{ document: null, includePages: [0], pageIndices: [0] }], copyLevels: null } });";
+
+        // 다음에 시작하는 저장 하나를 0.6초 붙들어 두고(입력 상자를 적용하느라 기다리는 사이를 흉내 낸다) 그 사이에 1쪽 내보내기를 시작시킨다.
+        // 내보낼 데이터가 호스트로 가는 것은 1.5초 늦춘다 → 붙들린 저장이 풀릴 때 내보내기는 아직 돌고 있다
+        const string SigCloseBusyJs = @"
+(function () {
+  var app = window.PDFViewerApplication, c = window.__pkClose = { held: 0, posts: 0 };
+  window.__pkSig.test = { beforeSave: function () {
+    window.__pkSig.test.beforeSave = null;
+    c.held++;
+    setTimeout(function () {
+      app.eventBus.dispatch('saveextractedpages', { source: window, data: { pageInfos: [{ document: null, includePages: [0], pageIndices: [0] }], copyLevels: null } });
+    }, 50);
+    return new Promise(function (r) { setTimeout(r, 600); });
+  } };
+  var realFetch = window.fetch;
+  window.fetch = function (url) {
+    if (String(url).indexOf('/save/') < 0) return realFetch.apply(this, arguments);
+    c.posts++;
+    var self = this, args = arguments;
+    if (c.posts > 1) return realFetch.apply(self, args);
+    return new Promise(function (r) { setTimeout(r, 1500); }).then(function () { return realFetch.apply(self, args); });
+  };
+  chrome.webview.postMessage('testresult|armed');
+})();";
+
+        const string SigCloseStateJs = @"
+(function () {
+  var c = window.__pkClose || {};
+  chrome.webview.postMessage('testresult|held=' + c.held + ';posts=' + c.posts + ';dirty=' + !!window.__hostDirty);
+})();";
+
+        // 편집 도구로 들어가, 파일에 원래 있던 주석(서명·그림)마다 PDF.js 가 편집기를 만들어 저장소에 넣기를 기다린다
+        const string ExistingEnterJs = @"
+(async function () {
+  try {
+    var app = window.PDFViewerApplication, T = globalThis.pdfjsLib.AnnotationEditorType, st = app.pdfDocument.annotationStorage;
+    app.eventBus.dispatch('switchannotationeditormode', { source: window, mode: T.FREETEXT });
+    var n = 0, t0 = Date.now();
+    while (Date.now() - t0 < 8000) {
+      n = 0;
+      for (const pair of st) if (pair[1] && pair[1].annotationElementId && typeof pair[1].serialize === 'function') n++;
+      if (n >= 2) break;
+      await new Promise(function (r) { setTimeout(r, 100); });
+    }
+    await new Promise(function (r) { setTimeout(r, 300); });
+    chrome.webview.postMessage('testresult|editors=' + n + ';mode=' + app.pdfViewer.annotationEditorMode + ';dirty=' + !!window.__hostDirty);
+  } catch (e) { chrome.webview.postMessage('testresult|error:' + e); }
+})();";
+
+        // 파일에 원래 있던 주석의 편집기 가운데 아직 손대지 않은 것 하나를: what 이 delete 면 지우고(뷰어에서 골라 Delete 를 누른 것과 같다), move 면 30pt 옮긴다
+        static string ExistingChangeJs(string what)
+        {
+            return @"
+(async function () {
+  try {
+    var app = window.PDFViewerApplication, st = app.pdfDocument.annotationStorage;
+    var ui = app.pdfViewer._layerProperties.annotationEditorUIManager, target = null;
+    for (const pair of st) {
+      var v = pair[1];
+      if (v && v.annotationElementId && !v.deleted && typeof v.serialize === 'function' && v.serialize(false, null) === null) { target = v; break; }
+    }
+    if (!target) throw new Error('no untouched editor of an annotation that was in the file');
+    if ('" + what + @"' === 'delete') {
+      ui.setSelected(target);
+      await new Promise(function (r) { setTimeout(r, 400); });     // (고르면 뜨는 작은 도구 줄이 다 만들어진 뒤에 지운다 — 사람이 하는 순서)
+      ui.delete();
+    }
+    else target.translateInPage(0, 30);
+    await new Promise(function (r) { setTimeout(r, 100); });
+    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Delete', bubbles: true }));
+    await new Promise(function (r) { setTimeout(r, 500); });
+    chrome.webview.postMessage('testresult|" + what + @"=' + target.annotationElementId + ';flag=' + !!target.deleted + ';kept=' + st.has(target.id) +
+      ';changed=' + (target.serialize(false, null) !== null) + ';dirty=' + !!window.__hostDirty);
+  } catch (e) { chrome.webview.postMessage('testresult|error:' + e); }
+})();";
+        }
+
+        // 1쪽에 주석으로 들어 있는 서명·그림(Stamp)의 수와 자리
+        const string ExistingRectsJs = @"
+(async function () {
+  try {
+    var anns = await (await window.PDFViewerApplication.pdfDocument.getPage(1)).getAnnotations(), out = [];
+    anns.forEach(function (a) { if (a.subtype === 'Stamp') out.push(a.rect.map(function (x) { return Math.round(x); }).join(',')); });
+    chrome.webview.postMessage('testresult|stamps=' + out.length + ';rects=' + out.sort().join('/'));
+  } catch (e) { chrome.webview.postMessage('testresult|error:' + e); }
+})();";
+
+        // 1쪽의 글자 수(글자 찾기·선택이 되는지)와, 글자를 고칠 수 있는 쪽인지
+        const string SigPageJs = @"
+(async function () {
+  try {
+    var page = await window.PDFViewerApplication.pdfDocument.getPage(1);
+    var tc = await page.getTextContent(), text = tc.items.map(function (i) { return i.str; }).join('');
+    var info = await window.__pkEdit.lines(1);
+    chrome.webview.postMessage('testresult|chars=' + text.length + ';editable=' + !!(info && info.ok) + ';why=' + ((info && info.why) || ''));
+  } catch (e) { chrome.webview.postMessage('testresult|error:' + e); }
+})();";
+
+        // 저장소에 들어 있는(주석으로 저장돼 있던) 서명을 지운 것으로 심는다
+        const string SigDeleteJs = @"
+(async function () {
+  try {
+    var doc = window.PDFViewerApplication.pdfDocument, st = doc.annotationStorage;
+    var anns = await (await doc.getPage(1)).getAnnotations(), target = null;
+    anns.forEach(function (a) { if (a.subtype === 'Stamp' && Math.abs(a.rect[0] - 100) < 1) target = a; });
+    if (!target) throw new Error('the saved signature annotation was not found');
+    st.setValue('pdfjs_internal_editor_9011', { id: target.id, deleted: true, pageIndex: 0, popupRef: '' });
+    chrome.webview.postMessage('testresult|deleted=' + target.id);
+  } catch (e) { chrome.webview.postMessage('testresult|error:' + e); }
+})();";
+
+        // 1쪽에 주석으로 저장돼 있는 서명·그림을 모두 지운 것으로 심는다
+        const string SigDeleteAllJs = @"
+(async function () {
+  try {
+    var doc = window.PDFViewerApplication.pdfDocument, st = doc.annotationStorage;
+    var anns = await (await doc.getPage(1)).getAnnotations(), n = 0;
+    anns.forEach(function (a) {
+      if (a.subtype !== 'Stamp') return;
+      st.setValue('pdfjs_internal_editor_' + (9030 + n), { id: a.id, deleted: true, pageIndex: 0, popupRef: '' });
+      n++;
+    });
+    chrome.webview.postMessage('testresult|deleted=' + n);
+  } catch (e) { chrome.webview.postMessage('testresult|error:' + e); }
+})();";
+
+        // 저장하고(다시 불러오지는 않는다) 그 저장의 박아 넣기 결과를 읽는다
+        async Task<string> SigSave(DocTab tab)
+        {
+            Task<string> saved = ExpectSaved(tab);
+            tab.RequestSave();
+            await WithTimeout(saved, 60000);
+            await Task.Delay(600);
+            return await tab.EvalTestAsync(SigInfoJs);
+        }
+
+        // 저장만 한다 (다시 불러오지 않는다)
+        async Task SaveOnly(DocTab tab)
+        {
+            Task<string> saved = ExpectSaved(tab);
+            tab.RequestSave();
+            await WithTimeout(saved, 60000);
+            await Task.Delay(700);
+        }
+
+        async Task SigReload(DocTab tab)
+        {
+            Task<bool> ready = ExpectReady(tab);
+            tab.NavigateTo(tab.DocPath);
+            await WithTimeout(ready, 30000);
+            await Task.Delay(500);
+        }
+
+        static bool SigIs(string fields, string key, string value) { return ProbeField(fields, key) == value; }
+
+        // 서명 도구로 넣은 서명을 박는 쪽은 쪽 전체가 그림 한 장이 되고, 서명의 선 그림은 저장된 파일 어디에도 남지 않아야 한다 (어느 저장 길에서나)
+        async Task<bool> SelftestSigRaster(string source, string dir)
+        {
+            bool ok = true;
+            DocTab tab = null;
+            try
+            {
+                sigUnmarkedPaths = 0;
+                string factsSrc = SigFileFacts(source);
+                string dctSrc = ProbeField(factsSrc, "dct");
+                int dctBase;
+                int.TryParse(dctSrc, out dctBase);
+
+                // (1) 서명을 넣고 저장만 한다: 서명한 쪽은 그림이 되고 서명 표시는 파일에 하나도 없다. 글자는 그대로 읽히고, 그 쪽의 글자는 고칠 수 없다
+                Flatten.TestOverride = true;
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_plain.pdf"));
+                string page0 = await tab.EvalTestAsync(SigPageJs);
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info1 = await SigSave(tab);
+                string facts1 = SigFileFacts(tab.DocPath);
+                await SigReload(tab);
+                string probe1 = await tab.EvalTestAsync(FlattenProbeJs);
+                string page1 = await tab.EvalTestAsync(SigPageJs);
+                bool plainOk = SigIs(info1, "done", "2") && SigIs(info1, "sigDone", "1") && SigIs(info1, "sigRaster", "1") && SigIs(info1, "sigVector", "0") &&
+                               SigIs(info1, "wiped", "0") && SigIs(info1, "wipeFailed", "0") && SigIs(info1, "dirty", "false") &&
+                               SigIs(facts1, "raster", "1") && SigIs(facts1, "sigMarks", "0") && SigIs(facts1, "vector", "0") && SigIs(facts1, "dct", dctSrc) && SigIs(facts1, "wipedObjs", "0") &&
+                               FlattenBaked(probe1) && SigIs(page1, "editable", "false") && SigIs(page1, "why", "raster") &&
+                               ProbeField(page0, "chars").Length > 0 && ProbeField(page1, "chars") == ProbeField(page0, "chars");
+                SelftestLog("TOOL signed page as image → " + info1 + " → file " + facts1 + " → " + probe1 + " → page 1 before " + page0 + " after " + page1 + (plainOk ? "" : "  FAILED"));
+                if (!plainOk) ok = false;
+
+                // (1-1) 이미 그림이 된 쪽에 한 번 더 서명한다: 앞의 서명도 새 서명도 보인다
+                await tab.Core.ExecuteScriptAsync("window.__pkSeedShift = 100;");
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info1b = await SigSave(tab);
+                string facts1b = SigFileFacts(tab.DocPath);
+                await SigReload(tab);
+                string probe1b = await tab.EvalTestAsync(FlattenProbeJs);
+                bool againOk = SigIs(info1b, "sigRaster", "1") && SigIs(info1b, "sigVector", "0") && SigIs(facts1b, "raster", "2") && SigIs(facts1b, "sigMarks", "0") &&
+                               SigIs(facts1b, "vector", "0") && FlattenBaked(probe1b) && ColorNear(ProbeField(probe1b, "sig2"), 255, 0, 0, 8);
+                SelftestLog("TOOL signed page as image, signed again → " + info1b + " → file " + facts1b + " → " + probe1b + (againOk ? "" : "  FAILED"));
+                if (!againOk) ok = false;
+                RemoveTab(tab);
+
+                // (2) 그림이 클 때(사진·스캔이 든 쪽) 쓰는 JPEG 길
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_jpeg.pdf"));
+                await tab.Core.ExecuteScriptAsync("window.__pkSig.test = { forceJpeg: true };");
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info2 = await SigSave(tab);
+                string facts2 = SigFileFacts(tab.DocPath);
+                await SigReload(tab);
+                string probe2 = await tab.EvalTestAsync(FlattenProbeJs);
+                bool jpegOk = SigIs(info2, "sigRaster", "1") && SigIs(info2, "sigVector", "0") && SigIs(facts2, "raster", "1") && SigIs(facts2, "sigMarks", "0") &&
+                              SigIs(facts2, "dct", (dctBase + 1).ToString()) && FlattenBaked(probe2);
+                SelftestLog("TOOL signed page as image (JPEG) → " + info2 + " → file " + facts2 + " → " + probe2 + (jpegOk ? "" : "  FAILED"));
+                if (!jpegOk) ok = false;
+                RemoveTab(tab);
+
+                // (3) 화면이 가려져 있을 때(창을 내렸거나 다른 탭)의 그리기 길
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_hidden.pdf"));
+                await tab.Core.ExecuteScriptAsync("window.__pkSig.test = { print: true };");
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info3 = await SigSave(tab);
+                string facts3 = SigFileFacts(tab.DocPath);
+                await SigReload(tab);
+                string probe3 = await tab.EvalTestAsync(FlattenProbeJs);
+                bool hiddenOk = SigIs(info3, "sigRaster", "1") && SigIs(info3, "sigVector", "0") && SigIs(facts3, "raster", "1") && SigIs(facts3, "sigMarks", "0") && FlattenBaked(probe3);
+                SelftestLog("TOOL signed page as image (drawn as if hidden) → " + info3 + " → file " + facts3 + " → " + probe3 + (hiddenOk ? "" : "  FAILED"));
+                if (!hiddenOk) ok = false;
+                RemoveTab(tab);
+
+                // (4) 그림으로 바꾼 쪽이 제대로 보이는지의 확인이 실패하면: 평소대로(선 그림으로) 저장하고, 서명을 보호하지 못했다고 알린다
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_fallback.pdf"));
+                await tab.Core.ExecuteScriptAsync("window.__pkSig.test = { failCheck: true };");
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info4 = await SigSave(tab);
+                string facts4 = SigFileFacts(tab.DocPath);
+                await SigReload(tab);
+                string probe4 = await tab.EvalTestAsync(FlattenProbeJs);
+                bool told = (tab.FlattenLeakShown ?? "").Contains("그림으로 바꾸지 못해");
+                bool fallbackOk = SigIs(info4, "done", "2") && SigIs(info4, "sigRaster", "0") && SigIs(info4, "sigVector", "1") && SigIs(info4, "dirty", "false") &&
+                                  SigIs(facts4, "raster", "0") && SigIs(facts4, "vector", "1") && SigIs(facts4, "sigStreams", "1") && SigIs(facts4, "paths", "1") &&
+                                  SigIs(facts1, "paths", "0") && FlattenBaked(probe4) && told;   // (paths: 선 그림을 찾는 검사가 이 파일에서는 찾고, 그림으로 바꾼 (1)의 파일에서는 못 찾는다)
+                SelftestLog("TOOL signed page as image (check fails → saved the old way) → " + info4 + " → file " + facts4 + " → " + probe4 + " told=" + told + (fallbackOk ? "" : "  FAILED"));
+                if (!fallbackOk) ok = false;
+                RemoveTab(tab);
+
+                // (4-1) 쪽을 그리는 것이 오래 걸리면 인쇄용으로 다시 그린다 (그리다 화면이 가려진 경우와 같은 길)
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_slow.pdf"));
+                await tab.Core.ExecuteScriptAsync("window.__pkSig.test = { drawLimits: [0, 120000] };");
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info4b = await SigSave(tab);
+                string facts4b = SigFileFacts(tab.DocPath);
+                await SigReload(tab);
+                string probe4b = await tab.EvalTestAsync(FlattenProbeJs);
+                int switches4b;
+                int.TryParse(ProbeField(info4b, "switches"), out switches4b);   // (인쇄용으로 바꿔 다시 그린 횟수: 그 길을 정말 지났는지)
+                bool slowOk = SigIs(info4b, "sigRaster", "1") && SigIs(info4b, "sigVector", "0") && SigIs(facts4b, "raster", "1") && SigIs(facts4b, "sigMarks", "0") && FlattenBaked(probe4b) &&
+                              switches4b >= 1 && SigIs(info1, "switches", "0");
+                SelftestLog("TOOL signed page as image (slow drawing → drawn again for print) → " + info4b + " → file " + facts4b + " → " + probe4b + (slowOk ? "" : "  FAILED"));
+                if (!slowOk) ok = false;
+                RemoveTab(tab);
+
+                // (4-2) 그것도 끝나지 않으면 그만두고 평소대로 저장한다: 저장이 끝나지 않는 일은 없다
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_stuck.pdf"));
+                await tab.Core.ExecuteScriptAsync("window.__pkSig.test = { drawLimits: [0, 0] };");
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info4c = await SigSave(tab);
+                string facts4c = SigFileFacts(tab.DocPath);
+                await SigReload(tab);
+                string probe4c = await tab.EvalTestAsync(FlattenProbeJs);
+                bool toldStuck = (tab.FlattenLeakShown ?? "").Contains("그림으로 바꾸지 못해");
+                bool stuckOk = SigIs(info4c, "done", "2") && SigIs(info4c, "sigRaster", "0") && SigIs(info4c, "sigVector", "1") && SigIs(info4c, "dirty", "false") &&
+                               SigIs(facts4c, "raster", "0") && SigIs(facts4c, "vector", "1") && FlattenBaked(probe4c) && toldStuck;
+                SelftestLog("TOOL signed page as image (drawing never ends → saved the old way) → " + info4c + " → file " + facts4c + " → " + probe4c + " told=" + toldStuck + (stuckOk ? "" : "  FAILED"));
+                if (!stuckOk) ok = false;
+                RemoveTab(tab);
+
+                // (4-3) 쪽을 그리는 데 쓸 수 있는 시간을 다 쓰면 그만두고 평소대로 저장한다 (도구가 기다리는 시간보다 먼저 끝난다)
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_budget.pdf"));
+                await tab.Core.ExecuteScriptAsync("window.__pkSig.test = { budget: 1 };");
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info4d = await SigSave(tab);
+                string facts4d = SigFileFacts(tab.DocPath);
+                bool toldBudget = (tab.FlattenLeakShown ?? "").Contains("그림으로 바꾸지 못해");
+                bool budgetOk = SigIs(info4d, "done", "2") && SigIs(info4d, "sigRaster", "0") && SigIs(info4d, "sigVector", "1") && SigIs(facts4d, "raster", "0") && SigIs(facts4d, "vector", "1") && toldBudget;
+                SelftestLog("TOOL signed page as image (out of time → saved the old way) → " + info4d + " → file " + facts4d + " told=" + toldBudget + (budgetOk ? "" : "  FAILED"));
+                if (!budgetOk) ok = false;
+                RemoveTab(tab);
+
+                // (4-4) 저장하고 닫는 중에 서명을 보호하지 못하면: 닫기 전에 알리고, 탭을 닫지 않는다. 다시 저장하면 한 번 더 시도한다
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_closing.pdf"));
+                await tab.Core.ExecuteScriptAsync("window.__pkSig.test = { failCheck: true };");
+                await tab.EvalTestAsync(FlattenSeedJs);
+                tab.CloseAfterSave = true;
+                Task<string> savedClosing = ExpectSaved(tab);
+                tab.RequestSave();
+                await WithTimeout(savedClosing, 60000);
+                await Task.Delay(800);
+                bool keptOpen = docs.Contains(tab) && !tab.CloseAfterSave && !tab.ForceClose;
+                bool toldClosing = (tab.FlattenLeakShown ?? "").Contains("그림으로 바꾸지 못해");
+                string facts4e = SigFileFacts(tab.DocPath);
+                string info4f = "", facts4f = "";
+                bool retryOk = false, closedOk = false;
+                if (keptOpen)
+                {
+                    await tab.Core.ExecuteScriptAsync("window.__pkSig.test = null;");
+                    info4f = await SigSave(tab);          // (다시 저장: 이번에는 그림으로 바뀐다)
+                    facts4f = SigFileFacts(tab.DocPath);
+                    retryOk = SigIs(info4f, "sigRaster", "1") && SigIs(info4f, "sigVector", "0") && SigIs(facts4f, "raster", "1") && SigIs(facts4f, "vector", "0") &&
+                              SigIs(facts4f, "sigMarks", "0") && SigIs(facts4f, "paths", "0") && (tab.FlattenLeakShown ?? "") == "" && docs.Contains(tab);
+                    // 문제없이 저장되면 저장하고 닫기는 탭을 닫는다
+                    tab.CloseAfterSave = true;
+                    Task<string> savedClosed = ExpectSaved(tab);
+                    tab.RequestSave();
+                    await WithTimeout(savedClosed, 60000);
+                    await Task.Delay(800);
+                    closedOk = !docs.Contains(tab);
+                    if (!closedOk) RemoveTab(tab);
+                }
+                else if (docs.Contains(tab)) RemoveTab(tab);
+                bool closingOk = keptOpen && toldClosing && SigIs(facts4e, "vector", "1") && retryOk && closedOk;
+                SelftestLog("TOOL signed page as image (save and close, not protected → told, tab kept; saved again → protected; save and close → closed) → kept=" + keptOpen +
+                            " told=" + toldClosing + " file " + facts4e + " → again " + info4f + " → file " + facts4f + " closed=" + closedOk + (closingOk ? "" : "  FAILED"));
+                if (!closingOk) ok = false;
+                tab = null;
+
+                // (5) 쪽을 그리는 사이에 그림을 하나 더 넣으면: 그 그림까지 넣어 다시 그린다 (그림에 없는 것이 쪽에서 사라지지 않는다)
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_between.pdf"));
+                await tab.Core.ExecuteScriptAsync(@"window.__pkSig.test = { between: function () {
+  var st = window.PDFViewerApplication.pdfDocument.annotationStorage, T = globalThis.pdfjsLib.AnnotationEditorType;
+  var c = new OffscreenCanvas(60, 30), g = c.getContext('2d');
+  g.fillStyle = '#00c000'; g.fillRect(0, 0, 60, 30);
+  st.setValue('pdfjs_internal_editor_9021', { annotationType: T.STAMP, bitmapId: 'image_test_9021', bitmap: c.transferToImageBitmap(), pageIndex: 0,
+    rect: [100, 400, 200, 440], rotation: 0, isSvg: false, structTreeParentId: null });
+} };");
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info5 = await SigSave(tab);
+                string facts5 = SigFileFacts(tab.DocPath);
+                await SigReload(tab);
+                string probe5 = await tab.EvalTestAsync(FlattenProbeJs);
+                bool betweenOk = SigIs(info5, "done", "3") && SigIs(info5, "sigRaster", "1") && SigIs(info5, "sigVector", "0") && SigIs(facts5, "raster", "1") && SigIs(facts5, "sigMarks", "0") &&
+                                 SigIs(facts5, "vector", "0") && FlattenBaked(probe5) && ColorNear(ProbeField(probe5, "sig2"), 0, 192, 0, 16);
+                SelftestLog("TOOL signed page as image (a picture added while drawing) → " + info5 + " → file " + facts5 + " → " + probe5 + (betweenOk ? "" : "  FAILED"));
+                if (!betweenOk) ok = false;
+                RemoveTab(tab);
+
+                // (5-1) 저장이 주석을 다 읽어 간 뒤(파일에 쓰기 전)에 넣은 것은 이번 파일에 없다 → 저장이 끝나도 "수정됨"으로 남고, 다음 저장에 들어간다
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_late.pdf"));
+                //       (쪽을 그리는 사이에도 하나 넣는다: 그것은 이번 파일에 들어가고, 그 때문에 PDF.js 가 뒤에 넣은 것을 따로 알리지 않아도 놓치지 않아야 한다)
+                await tab.Core.ExecuteScriptAsync(@"(function () {
+  function add(n, x) {
+    var st = window.PDFViewerApplication.pdfDocument.annotationStorage, T = globalThis.pdfjsLib.AnnotationEditorType;
+    var c = new OffscreenCanvas(60, 30), g = c.getContext('2d');
+    g.fillStyle = '#00c000'; g.fillRect(0, 0, 60, 30);
+    st.setValue('pdfjs_internal_editor_' + n, { annotationType: T.STAMP, bitmapId: 'image_test_' + n, bitmap: c.transferToImageBitmap(), pageIndex: 1,
+      rect: [x, 400, x + 100, 440], rotation: 0, isSvg: false, structTreeParentId: null });
+  }
+  window.__pkSig.test = { between: function () { add(9042, 300); }, afterLast: function () { add(9041, 100); } };
+})();");
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info5b = await SigSave(tab);
+                string facts5b = SigFileFacts(tab.DocPath);
+                bool hostDirty5b = tab.Dirty;
+                string info5c = await SigSave(tab);
+                bool hostDirty5c = tab.Dirty;
+                await SigReload(tab);
+                string probe5c = await tab.EvalTestAsync(FlattenProbeJs);
+                bool lateOk = SigIs(info5b, "done", "3") && SigIs(info5b, "sigRaster", "1") && SigIs(info5b, "dirty", "true") && hostDirty5b && SigIs(facts5b, "raster", "1") &&
+                              SigIs(info5c, "done", "4") && SigIs(info5c, "sigRaster", "1") && SigIs(info5c, "dirty", "false") && !hostDirty5c && FlattenBaked(probe5c);
+                SelftestLog("TOOL signed page as image (a picture added after the last pass) → " + info5b + " host dirty=" + hostDirty5b + " → file " + facts5b + " → saved again " + info5c + " host dirty=" + hostDirty5c + " → " + probe5c + (lateOk ? "" : "  FAILED"));
+                if (!lateOk) ok = false;
+                RemoveTab(tab);
+
+                // (6) 서명을 넣어 둔 채 글자를 고치고 저장한다: 서명은 먼저 주석으로 문서에 들어가므로 그 선 그림이 바이트에 들어 있다 → 저장 결과에서 지워져야 한다
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_edit.pdf"));
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string edit6 = await tab.EvalTestAsync(EditJs(@"
+    var info = await window.__pkEdit.lines(3), line = null;
+    for (var i = 0; i < info.lines.length; i++) if (info.lines[i].text.indexOf('Third and last') >= 0) line = info.lines[i];
+    var ok = await window.__pkEdit.apply([{ type: 'text', page: 2, line: line.id, oldText: line.text, text: 'Third page, edited before the signature was saved.' }]);
+    post('ok=' + ok + ';' + st());"), 60000);
+                string info6 = await SigSave(tab);
+                string facts6 = SigFileFacts(tab.DocPath);
+                await SigReload(tab);
+                string probe6 = await tab.EvalTestAsync(FlattenProbeJs);
+                string text6 = await tab.EvalTestAsync(EditSettledJs(3));
+                bool editOk = SigIs(edit6, "ok", "true") && SigIs(info6, "sigRaster", "1") && SigIs(info6, "sigVector", "0") && SigIs(info6, "wiped", "1") && SigIs(info6, "wipeFailed", "0") &&
+                              SigIs(facts6, "raster", "1") && SigIs(facts6, "sigStreams", "0") && SigIs(facts6, "wipedObjs", "1") && FlattenBaked(probe6) &&
+                              HasText(ProbeField(text6, "text"), "edited before the signature was saved");
+                SelftestLog("TOOL signed page as image (text edited first) → " + edit6 + " → " + info6 + " → file " + facts6 + " → " + probe6 + (editOk ? "" : "  FAILED"));
+                if (!editOk) ok = false;
+                RemoveTab(tab);
+
+                // (7) 쪽을 지운 채 저장 (PDF.js의 다른 저장 길): 여기서도 서명이 먼저 주석으로 들어간다
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_pages.pdf"));
+                await tab.EvalTestAsync(FlattenSeedJs);
+                Task<string> pagesSaved = ExpectSaved(tab);
+                Task<bool> pagesReady = ExpectReady(tab);
+                await tab.Core.ExecuteScriptAsync("window.PDFViewerApplication.onSavePages({ data: { pageInfos: [{ document: null, includePages: [0, 1], pageIndices: [0, 1] }], copyLevels: null } });");
+                await WithTimeout(pagesSaved, 60000);
+                string probe7 = await FlattenProbeAfter(tab, pagesReady);
+                string facts7 = SigFileFacts(tab.DocPath);
+                bool pagesOk = SigIs(facts7, "raster", "1") && SigIs(facts7, "sigStreams", "0") && SigIs(facts7, "wipedObjs", "1") && SigIs(facts7, "vector", "0") && FlattenBaked(probe7);
+                SelftestLog("TOOL signed page as image (pages removed) → file " + facts7 + " → " + probe7 + (pagesOk ? "" : "  FAILED"));
+                if (!pagesOk) ok = false;
+                RemoveTab(tab);
+
+                // (8) 고른 쪽만 다른 파일로 내보낸다: 내보낸 파일에서도 서명한 쪽은 그림이고 선 그림이 없다. 열려 있는 문서의 파일은 그대로다
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_export_source.pdf"));
+                await tab.EvalTestAsync(FlattenSeedJs);
+                byte[] exportSourceBytes = File.ReadAllBytes(tab.DocPath);
+                string exported = Path.Combine(dir, "sig_export_out.pdf");
+                tab.SelftestSaveAsPath = exported;
+                Task<string> exportSaved = ExpectSaved(tab);
+                await tab.Core.ExecuteScriptAsync("window.PDFViewerApplication.eventBus.dispatch('saveextractedpages', { source: window, data: { pageInfos: [{ document: null, includePages: [0], pageIndices: [0] }], copyLevels: null } });");
+                string exportedTo = await WithTimeout(exportSaved, 60000);
+                await Task.Delay(600);
+                string info8 = await tab.EvalTestAsync(SigInfoJs);
+                string facts8 = File.Exists(exported) ? SigFileFacts(exported) : "(no file)";
+                bool sourceSame = File.ReadAllBytes(tab.DocPath).SequenceEqual(exportSourceBytes);
+                bool exportOk = string.Equals(exportedTo, exported, StringComparison.OrdinalIgnoreCase) && SigIs(info8, "sigRaster", "1") && SigIs(info8, "sigVector", "0") && SigIs(info8, "dirty", "true") &&
+                                SigIs(facts8, "raster", "1") && SigIs(facts8, "sigStreams", "0") && SigIs(facts8, "wipedObjs", "1") && SigIs(facts8, "vector", "0") && sourceSame;
+                SelftestLog("TOOL signed page as image (exported pages) → " + info8 + " → file " + facts8 + " source untouched=" + sourceSame + (exportOk ? "" : "  FAILED"));
+                if (!exportOk) ok = false;
+                RemoveTab(tab);
+                // 내보낸 파일을 열어 본다
+                tab = await FlattenTestTab(exported, Path.Combine(dir, "sig_export_view.pdf"));
+                string probe8 = await tab.EvalTestAsync(FlattenProbeJs);
+                string count8 = await tab.EvalTestAsync("chrome.webview.postMessage('testresult|' + window.PDFViewerApplication.pagesCount);");
+                SelftestLog("TOOL signed page as image (exported pages, opened) → pages=" + count8 + " " + probe8 + (count8 == "1" && FlattenBaked(probe8) ? "" : "  FAILED"));
+                if (count8 != "1" || !FlattenBaked(probe8)) ok = false;
+                RemoveTab(tab);
+
+                // (9) 합치기처럼 문서를 다시 만들어 불러온 뒤 저장
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_merged.pdf"));
+                await tab.EvalTestAsync(FlattenSeedJs);
+                Task<bool> mergedReady = ExpectReady(tab);
+                await tab.Core.ExecuteScriptAsync("window.PDFViewerApplication.eventBus.dispatch('saveandload', { source: window, data: { pageInfos: [{ document: null, includePages: [0, 1, 2], pageIndices: [0, 1, 2] }], copyLevels: null } });");
+                await WithTimeout(mergedReady, 30000);
+                await Task.Delay(500);
+                string info9 = await SigSave(tab);
+                string facts9 = SigFileFacts(tab.DocPath);
+                await SigReload(tab);
+                string probe9 = await tab.EvalTestAsync(FlattenProbeJs);
+                bool mergedOk = SigIs(info9, "sigRaster", "1") && SigIs(info9, "sigVector", "0") && SigIs(info9, "wiped", "1") && SigIs(facts9, "raster", "1") && SigIs(facts9, "sigStreams", "0") &&
+                                SigIs(facts9, "vector", "0") && FlattenBaked(probe9);
+                SelftestLog("TOOL signed page as image (after a merge) → " + info9 + " → file " + facts9 + " → " + probe9 + (mergedOk ? "" : "  FAILED"));
+                if (!mergedOk) ok = false;
+                RemoveTab(tab);
+
+                // (10) 회전 저장과 함께
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_rotate.pdf"));
+                string rot0 = await tab.EvalTestAsync(FlattenProbeJs);
+                await tab.EvalTestAsync(FlattenSeedJs);
+                Task<bool> rotReady = ExpectReady(tab);
+                tab.Rotate(new List<int> { 1 }, 90);
+                string probe10 = await FlattenProbeAfter(tab, rotReady);
+                string facts10 = SigFileFacts(tab.DocPath);
+                int rotBefore, rotAfter;
+                int.TryParse(ProbeField(rot0, "rot"), out rotBefore);
+                int.TryParse(ProbeField(probe10, "rot"), out rotAfter);
+                bool rotateOk = SigIs(facts10, "raster", "1") && SigIs(facts10, "sigMarks", "0") && SigIs(facts10, "vector", "0") && FlattenBaked(probe10) && rotAfter == (rotBefore + 90) % 360;
+                SelftestLog("TOOL signed page as image (with a rotation) → file " + facts10 + " → " + probe10 + (rotateOk ? "" : "  FAILED"));
+                if (!rotateOk) ok = false;
+                RemoveTab(tab);
+
+                // (11) 주석으로 저장해 둔 서명(자동 박아 넣기를 끈 저장)을 — 도구로 박는다 / 옮겨서 저장한다 / 지우고 저장한다: 어느 경우에도 그 선 그림은 파일에 남지 않는다
+                Flatten.TestOverride = false;
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_tool.pdf"));
+                await tab.EvalTestAsync(FlattenSeedJs);
+                await FlattenSaveAndReload(tab);
+                string facts11a = SigFileFacts(tab.DocPath);
+                Task<bool> toolReady = ExpectReady(tab);
+                FlattenOutcome tool = await tab.FlattenAsync("sign");
+                string probe11 = tool.Done > 0 ? await FlattenProbeAfter(tab, toolReady) : "(not reloaded)";
+                string facts11 = SigFileFacts(tab.DocPath);
+                bool toolOk = SigIs(facts11a, "sigStreams", "1") && SigIs(facts11a, "raster", "0") && tool.Done == 2 && tool.SigRaster == 1 && tool.SigVector == 0 && tool.Wiped == 1 && tool.WipeFailed == 0 &&
+                              SigIs(facts11, "raster", "1") && SigIs(facts11, "sigStreams", "0") && SigIs(facts11, "wipedObjs", "1") && SigIs(facts11, "vector", "0") && FlattenBaked(probe11);
+                SelftestLog("TOOL signed page as image (saved as an annotation, then the tool) → file " + facts11a + " → " + tool.Summary() + " → file " + facts11 + " → " + probe11 + (toolOk ? "" : "  FAILED"));
+                if (!toolOk) ok = false;
+                RemoveTab(tab);
+
+                Flatten.TestOverride = false;
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_moved.pdf"));
+                await tab.EvalTestAsync(FlattenSeedJs);
+                await FlattenSaveAndReload(tab);
+                Flatten.TestOverride = true;
+                tab.SendFlattenSetting();
+                await tab.EvalTestAsync(FlattenMoveJs);
+                string info12 = await SigSave(tab);
+                string facts12 = SigFileFacts(tab.DocPath);
+                await SigReload(tab);
+                string probe12 = await tab.EvalTestAsync(FlattenProbeJs);
+                bool movedOk = SigIs(info12, "done", "1") && SigIs(info12, "sigRaster", "1") && SigIs(info12, "sigVector", "0") && SigIs(info12, "wiped", "1") && SigIs(facts12, "raster", "1") &&
+                               SigIs(facts12, "sigStreams", "0") && SigIs(facts12, "vector", "0") && StampCount(probe12) == 1 && ColorNear(ProbeField(probe12, "sig2"), 255, 0, 0, 8) &&
+                               !ColorNear(ProbeField(probe12, "sig"), 255, 0, 0, 8) && ColorNear(ProbeField(probe12, "imgA"), 0, 0, 255, 16);
+                SelftestLog("TOOL signed page as image (a saved signature moved) → " + info12 + " → file " + facts12 + " → " + probe12 + (movedOk ? "" : "  FAILED"));
+                if (!movedOk) ok = false;
+                RemoveTab(tab);
+
+                Flatten.TestOverride = false;
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_deleted.pdf"));
+                await tab.EvalTestAsync(FlattenSeedJs);
+                await FlattenSaveAndReload(tab);
+                Flatten.TestOverride = true;
+                tab.SendFlattenSetting();
+                string deleted = await tab.EvalTestAsync(SigDeleteJs);
+                string info13 = await SigSave(tab);
+                string facts13 = SigFileFacts(tab.DocPath);
+                await SigReload(tab);
+                string probe13 = await tab.EvalTestAsync(FlattenProbeJs);
+                bool deletedOk = SigIs(info13, "done", "0") && SigIs(info13, "sigRaster", "0") && SigIs(info13, "wiped", "1") && SigIs(info13, "wipeFailed", "0") && SigIs(facts13, "raster", "0") &&
+                                 SigIs(facts13, "sigStreams", "0") && SigIs(facts13, "wipedObjs", "1") && StampCount(probe13) == 1 &&
+                                 !ColorNear(ProbeField(probe13, "sigA"), 255, 0, 0, 8) && ColorNear(ProbeField(probe13, "imgA"), 0, 0, 255, 16);
+                SelftestLog("TOOL signed page as image (a saved signature deleted) → " + deleted + " → " + info13 + " → file " + facts13 + " → " + probe13 + (deletedOk ? "" : "  FAILED"));
+                if (!deletedOk) ok = false;
+                RemoveTab(tab);
+
+                // (14) 자동 박아 넣기를 끈 채 서명을 지워 저장한 파일에는 그 선 그림이 쓰이지 않는 채로 남아 있다 → 도구를 돌리면 박을 것이 없어도 그것을 지우고 저장한다
+                Flatten.TestOverride = false;
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_leftover.pdf"));
+                await tab.EvalTestAsync(FlattenSeedJs);
+                await FlattenSaveAndReload(tab);
+                string deletedAll = await tab.EvalTestAsync(SigDeleteAllJs);
+                await FlattenSaveAndReload(tab);
+                string facts14a = SigFileFacts(tab.DocPath);
+                string probe14a = await tab.EvalTestAsync(FlattenProbeJs);
+                Task<bool> leftoverReady = ExpectReady(tab);
+                FlattenOutcome leftover = await tab.FlattenAsync("sign");
+                string probe14 = leftover.Wiped > 0 ? await FlattenProbeAfter(tab, leftoverReady) : "(not reloaded)";
+                string facts14 = SigFileFacts(tab.DocPath);
+                string page14 = await tab.EvalTestAsync(SigPageJs);
+                bool leftoverOk = SigIs(facts14a, "sigStreams", "1") && StampCount(probe14a) == 0 && leftover.Done == 0 && leftover.Wiped == 1 && leftover.WipeFailed == 0 && string.IsNullOrEmpty(leftover.Error) &&
+                                  SigIs(facts14, "sigStreams", "0") && SigIs(facts14, "wipedObjs", "1") && SigIs(facts14, "raster", "0") && StampCount(probe14) == 0 &&
+                                  ProbeField(page14, "chars").Length > 0 && ProbeField(page14, "chars") != "0";
+                SelftestLog("TOOL signed page as image (a deleted signature left in the file, then the tool) → " + deletedAll + " → file " + facts14a + " → " + leftover.Summary() + " → file " + facts14 + " → " + probe14 + " → " + page14 + (leftoverOk ? "" : "  FAILED"));
+                if (!leftoverOk) ok = false;
+                RemoveTab(tab);
+                tab = null;
+                Flatten.TestOverride = true;
+
+                // (15) 글꼴이 들어 있지 않은 한글 문서(미리 정해진 글자 대응표를 쓰는 글꼴): 뷰어는 대응표 파일을 읽어야 이 글자를 그린다.
+                //      쪽 그림은 저장 결과를 임시 문서로 열어 그리므로, 임시 문서도 본 문서와 같은 설정으로 열어야 글자가 그림에 들어간다.
+                //      ① 일부러 설정 없이 열게 하면(글자가 빠진 그림이 된다) 그것을 알아채 그림으로 바꾸지 않고 알린다 ② 평소에는 글자가 든 그림이 된다
+                string cmapSrc = Path.Combine(dir, "sig_cmap_source.pdf");
+                File.WriteAllBytes(cmapSrc, SigCmapPdf());
+                tab = await FlattenTestTab(cmapSrc, Path.Combine(dir, "sig_cmap_plain.pdf"));
+                string dark0 = await tab.EvalTestAsync(SigDarkJs);
+                await tab.Core.ExecuteScriptAsync("window.__pkSig.test = { plainOpen: true };");
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info15a = await SigSave(tab);
+                string facts15a = SigFileFacts(tab.DocPath);
+                bool told15 = (tab.FlattenLeakShown ?? "").Contains("그림으로 바꾸지 못해");
+                string why15 = await tab.EvalTestAsync(SigWhyJs);
+                RemoveTab(tab);
+                tab = await FlattenTestTab(cmapSrc, Path.Combine(dir, "sig_cmap.pdf"));
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info15 = await SigSave(tab);
+                string facts15 = SigFileFacts(tab.DocPath);
+                await SigReload(tab);
+                string dark1 = await tab.EvalTestAsync(SigDarkJs);
+                string probe15 = await tab.EvalTestAsync(FlattenProbeJs);
+                int d0, d1;
+                int.TryParse(ProbeField(dark0, "dark"), out d0);
+                int.TryParse(ProbeField(dark1, "dark"), out d1);
+                bool cmapOk = d0 > 500 && d1 > d0 * 0.7 && d1 < d0 * 1.4 &&
+                              SigIs(info15a, "sigRaster", "0") && SigIs(info15a, "sigVector", "1") && SigIs(facts15a, "raster", "0") && told15 &&
+                              ProbeField(why15, "why").Contains("not what the open document shows") &&
+                              SigIs(info15, "sigRaster", "1") && SigIs(info15, "sigVector", "0") && SigIs(facts15, "raster", "1") && SigIs(facts15, "sigMarks", "0") &&
+                              SigIs(facts15, "paths", "0") && FlattenBaked(probe15);
+                SelftestLog("TOOL signed page as image (Korean text in a font that is not in the file) → text before " + dark0 + " → opened without the viewer's settings: " + info15a +
+                            " → file " + facts15a + " told=" + told15 + " " + why15 + " → as usual: " + info15 + " → file " + facts15 + " → text after " + dark1 + " → " + probe15 + (cmapOk ? "" : "  FAILED"));
+                if (!cmapOk) ok = false;
+                RemoveTab(tab);
+
+                // (15-1) 박은 것이 쪽을 다 덮으면 박은 자리 밖에서 견줄 것이 없다 → 박기 전의 쪽을 따로 그려 통째로 견준다:
+                //        ① 설정 없이 열게 하면 그것으로 알아채 그림으로 바꾸지 않는다 ② 평소에는 그림이 된다
+                tab = await FlattenTestTab(cmapSrc, Path.Combine(dir, "sig_cmap_covered_plain.pdf"));
+                await tab.Core.ExecuteScriptAsync("window.__pkSig.test = { plainOpen: true, maskAll: true };");
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info15c = await SigSave(tab);
+                string why15c = await tab.EvalTestAsync(SigWhyJs);
+                RemoveTab(tab);
+                tab = await FlattenTestTab(cmapSrc, Path.Combine(dir, "sig_cmap_covered.pdf"));
+                await tab.Core.ExecuteScriptAsync("window.__pkSig.test = { maskAll: true };");
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info15d = await SigSave(tab);
+                string why15d = await tab.EvalTestAsync(SigWhyJs);
+                string facts15d = SigFileFacts(tab.DocPath);
+                bool coveredOk = SigIs(info15c, "sigRaster", "0") && SigIs(info15c, "sigVector", "1") && ProbeField(why15c, "why").Contains("a copy of the open document is not drawn like it") &&
+                                 SigIs(info15d, "sigRaster", "1") && SigIs(info15d, "sigVector", "0") && ProbeField(why15d, "why") == "" && ProbeField(why15d, "unbaked") == "1" &&
+                                 SigIs(facts15d, "raster", "1") && SigIs(facts15d, "paths", "0");
+                SelftestLog("TOOL signed page as image (the page fully covered: compared before placing) → opened without the viewer's settings: " + info15c + " " + why15c +
+                            " → as usual: " + info15d + " " + why15d + " → file " + facts15d + (coveredOk ? "" : "  FAILED"));
+                if (!coveredOk) ok = false;
+                RemoveTab(tab);
+                tab = null;
+
+                // (16) 인쇄가 끝나면 PDF.js 는 주석을 "수정 없음"으로 돌린다. 저장하지 않은 서명이 있으면 "수정됨"이 그대로여야 한다 (닫을 때 묻도록).
+                //      그 뒤에 넣은 것을 하나만 지우면 그대로 "수정됨"이고, 모두 지우면 저장할 것이 없으므로 "수정 없음"이 된다
+                tab = await FlattenTestTab(cmapSrc, Path.Combine(dir, "sig_print_dirty.pdf"));
+                await tab.EvalTestAsync(FlattenSeedJs);
+                await Task.Delay(200);
+                bool dirty16a = tab.Dirty;
+                await tab.Core.ExecuteScriptAsync("window.PDFViewerApplication.pdfDocument.annotationStorage.resetModified();");
+                await Task.Delay(300);
+                bool dirty16b = tab.Dirty;
+                await tab.Core.ExecuteScriptAsync("window.PDFViewerApplication.pdfDocument.annotationStorage.remove('pdfjs_internal_editor_9001');");
+                await Task.Delay(300);
+                bool dirty16c = tab.Dirty;
+                await tab.Core.ExecuteScriptAsync("window.PDFViewerApplication.pdfDocument.annotationStorage.remove('pdfjs_internal_editor_9002');");
+                await Task.Delay(300);
+                bool dirty16d = tab.Dirty;
+                bool printOk = dirty16a && dirty16b && dirty16c && !dirty16d;
+                SelftestLog("TOOL unsaved signature stays modified after printing → seeded dirty=" + dirty16a + " → after the print reset dirty=" + dirty16b +
+                            " → one removed dirty=" + dirty16c + " → all removed dirty=" + dirty16d + (printOk ? "" : "  FAILED"));
+                if (!printOk) ok = false;
+                RemoveTab(tab);
+
+                // (17) 저장한 뒤(다시 불러오지 않은 상태)에 그 서명을 지우면 "수정됨"이 된다 (파일에는 아직 있다). 다시 저장하면 파일에서도 빠진다.
+                //      남은 그림까지 지우면 또 "수정됨"이고, 저장하면 파일은 처음 그대로가 된다
+                tab = await FlattenTestTab(cmapSrc, Path.Combine(dir, "sig_delete_after_save.pdf"));
+                await tab.EvalTestAsync(FlattenSeedJs);
+                string info17 = await SigSave(tab);
+                bool dirty17a = tab.Dirty;
+                await tab.Core.ExecuteScriptAsync("window.PDFViewerApplication.pdfDocument.annotationStorage.remove('pdfjs_internal_editor_9001');");
+                await Task.Delay(300);
+                bool dirty17b = tab.Dirty;
+                await SigSave(tab);
+                bool dirty17c = tab.Dirty;
+                string facts17 = SigFileFacts(tab.DocPath);
+                await tab.Core.ExecuteScriptAsync("window.PDFViewerApplication.pdfDocument.annotationStorage.remove('pdfjs_internal_editor_9002');");
+                await Task.Delay(300);
+                bool dirty17d = tab.Dirty;
+                await SigSave(tab);
+                bool dirty17e = tab.Dirty;
+                bool back17 = File.ReadAllBytes(tab.DocPath).SequenceEqual(File.ReadAllBytes(cmapSrc));
+                bool deleteOk = SigIs(info17, "sigRaster", "1") && !dirty17a && dirty17b && !dirty17c && SigIs(facts17, "raster", "0") && SigIs(facts17, "sigMarks", "0") &&
+                                SigIs(facts17, "paths", "0") && dirty17d && !dirty17e && back17;
+                SelftestLog("TOOL saved signature removed afterwards → saved dirty=" + dirty17a + " → signature removed dirty=" + dirty17b + " → saved again dirty=" + dirty17c +
+                            " file " + facts17 + " → picture removed dirty=" + dirty17d + " → saved again dirty=" + dirty17e + " file as it was=" + back17 + (deleteOk ? "" : "  FAILED"));
+                if (!deleteOk) ok = false;
+                RemoveTab(tab);
+
+                // (18) 저장이 서명을 읽어 간 뒤(파일에 쓰기 전)에 그 서명을 지우면, 저장이 끝나도 "수정됨"으로 남는다 (파일에는 들어갔다)
+                tab = await FlattenTestTab(cmapSrc, Path.Combine(dir, "sig_delete_while_saving.pdf"));
+                await tab.EvalTestAsync(FlattenSeedJs);
+                await tab.Core.ExecuteScriptAsync("window.__pkSig.test = { afterLast: function () { window.PDFViewerApplication.pdfDocument.annotationStorage.remove('pdfjs_internal_editor_9001'); } };");
+                string info18 = await SigSave(tab);
+                bool dirty18a = tab.Dirty;
+                string facts18a = SigFileFacts(tab.DocPath);
+                await SigSave(tab);
+                bool dirty18b = tab.Dirty;
+                string facts18b = SigFileFacts(tab.DocPath);
+                bool whileOk = SigIs(info18, "sigRaster", "1") && dirty18a && SigIs(facts18a, "raster", "1") && !dirty18b && SigIs(facts18b, "raster", "0") &&
+                               SigIs(facts18b, "sigMarks", "0") && SigIs(facts18b, "paths", "0");
+                SelftestLog("TOOL signature removed while it was being saved → " + info18 + " host dirty=" + dirty18a + " file " + facts18a +
+                            " → saved again dirty=" + dirty18b + " file " + facts18b + (whileOk ? "" : "  FAILED"));
+                if (!whileOk) ok = false;
+                RemoveTab(tab);
+
+                // (19) 저장한 뒤에 서명을 옮기면 "수정됨"이 된다 (PDF.js 는 옮긴 것을 알리지 않는다). 마우스·글쇠를 누르기만 해서는 되지 않는다
+                tab = await FlattenTestTab(cmapSrc, Path.Combine(dir, "sig_move_after_save.pdf"));
+                await tab.EvalTestAsync(FlattenSeedJs);
+                await SigSave(tab);
+                bool dirty19a = tab.Dirty;
+                await tab.Core.ExecuteScriptAsync("window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true })); window.dispatchEvent(new KeyboardEvent('keyup', { key: 'a', bubbles: true }));");
+                await Task.Delay(300);
+                bool dirty19b = tab.Dirty;
+                await tab.Core.ExecuteScriptAsync(SigMoveRawJs);
+                await Task.Delay(300);
+                bool dirty19c = tab.Dirty;
+                string info19 = await SigSave(tab);
+                bool dirty19d = tab.Dirty;
+                await SigReload(tab);
+                string probe19 = await tab.EvalTestAsync(FlattenProbeJs);
+                bool moveOk = !dirty19a && !dirty19b && dirty19c && !dirty19d && SigIs(info19, "sigRaster", "1") &&
+                              ColorNear(ProbeField(probe19, "sig"), 255, 255, 255, 12) && ColorNear(ProbeField(probe19, "sig2"), 255, 0, 0, 12);
+                SelftestLog("TOOL saved signature moved afterwards → saved dirty=" + dirty19a + " → only touched dirty=" + dirty19b + " → moved dirty=" + dirty19c +
+                            " → saved again dirty=" + dirty19d + " " + info19 + " → " + probe19 + (moveOk ? "" : "  FAILED"));
+                if (!moveOk) ok = false;
+                RemoveTab(tab);
+                tab = null;
+
+                // (20) 색이 옅게 도는 쪽(색이 살짝 도는 스캔이 그렇다)에 검은 서명: 무손실로 넣으면 회색 한 가지 그림이 되고, JPEG 로 넣으면 색 그림이 된다.
+                //      어느 쪽이든, 열려 있는 문서와 견주는 그림은 파일에 넣는 값과 같은 식으로 만든 것이어야 한다
+                //      (아니면 멀쩡한 쪽을 "다르다"고 해서 서명을 보호하지 못한 채 저장한다)
+                string tintSrc = Path.Combine(dir, "sig_tint_source.pdf");
+                File.WriteAllBytes(tintSrc, SigTintPdf());
+                tab = await FlattenTestTab(tintSrc, Path.Combine(dir, "sig_tint.pdf"));
+                await tab.EvalTestAsync(SigSeedBlackJs);
+                string info20a = await SigSave(tab);
+                string why20a = await tab.EvalTestAsync(SigWhyJs);
+                string facts20a = SigFileFacts(tab.DocPath);
+                RemoveTab(tab);
+                tab = await FlattenTestTab(tintSrc, Path.Combine(dir, "sig_tint_jpeg.pdf"));
+                await tab.Core.ExecuteScriptAsync("window.__pkSig.test = { forceJpeg: true };");
+                await tab.EvalTestAsync(SigSeedBlackJs);
+                string info20b = await SigSave(tab);
+                string why20b = await tab.EvalTestAsync(SigWhyJs);
+                string facts20b = SigFileFacts(tab.DocPath);
+                bool tintOk = SigIs(info20a, "sigRaster", "1") && SigIs(info20a, "sigVector", "0") && ProbeField(why20a, "why") == "" && SigIs(facts20a, "raster", "1") &&
+                              SigIs(facts20a, "gray", "1") && SigIs(facts20a, "dct", "0") && SigIs(facts20a, "paths", "0") &&
+                              SigIs(info20b, "sigRaster", "1") && SigIs(info20b, "sigVector", "0") && ProbeField(why20b, "why") == "" && SigIs(facts20b, "raster", "1") &&
+                              SigIs(facts20b, "gray", "0") && SigIs(facts20b, "dct", "1") && SigIs(facts20b, "paths", "0");
+                SelftestLog("TOOL signed page as image (a lightly tinted page) → as one gray image: " + info20a + " " + why20a + " file " + facts20a +
+                            " → as a JPEG: " + info20b + " " + why20b + " file " + facts20b + (tintOk ? "" : "  FAILED"));
+                if (!tintOk) ok = false;
+                RemoveTab(tab);
+
+                // (21) 파일에 원래 있던 주석(서명·그림이 주석으로 든 파일): 편집 도구로 들어가면 PDF.js 가 주석마다 편집기를 만들어 저장소에 넣어 둔다.
+                //      저장한 뒤에 그것을 지우거나 옮기면 PDF.js 는 알리지 않는다 → 그래도 "수정됨"이 되어야 한다 (누르기만 해서는 되지 않는다)
+                Flatten.TestOverride = false;
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_existing_after_save.pdf"));
+                await tab.EvalTestAsync(FlattenSeedJs);
+                await FlattenSaveAndReload(tab);
+                string rects21a = await tab.EvalTestAsync(ExistingRectsJs);
+                string entered21 = await tab.EvalTestAsync(ExistingEnterJs);
+                await SaveOnly(tab);
+                bool dirty21a = tab.Dirty;
+                await tab.Core.ExecuteScriptAsync("window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true })); window.dispatchEvent(new KeyboardEvent('keyup', { key: 'a', bubbles: true }));");
+                await Task.Delay(500);
+                bool dirty21b = tab.Dirty;
+                string deleted21 = await tab.EvalTestAsync(ExistingChangeJs("delete"));
+                bool dirty21c = tab.Dirty;
+                await SaveOnly(tab);
+                bool dirty21d = tab.Dirty;
+                string moved21 = await tab.EvalTestAsync(ExistingChangeJs("move"));
+                bool dirty21e = tab.Dirty;
+                await SaveOnly(tab);
+                bool dirty21f = tab.Dirty;
+                await SigReload(tab);
+                string rects21b = await tab.EvalTestAsync(ExistingRectsJs);
+                bool existingOk = SigIs(rects21a, "stamps", "2") && SigIs(entered21, "editors", "2") && !dirty21a && !dirty21b &&
+                                  SigIs(deleted21, "flag", "true") && SigIs(deleted21, "kept", "true") && dirty21c && !dirty21d &&
+                                  SigIs(moved21, "changed", "true") && dirty21e && !dirty21f &&
+                                  SigIs(rects21b, "stamps", "1") && !("/" + ProbeField(rects21a, "rects") + "/").Contains("/" + ProbeField(rects21b, "rects") + "/");
+                SelftestLog("TOOL annotation that was in the file, changed after a save → " + rects21a + " → " + entered21 + " → saved dirty=" + dirty21a + " → only touched dirty=" + dirty21b +
+                            " → deleted " + deleted21 + " host dirty=" + dirty21c + " → saved dirty=" + dirty21d + " → moved " + moved21 + " host dirty=" + dirty21e +
+                            " → saved dirty=" + dirty21f + " → reopened " + rects21b + (existingOk ? "" : "  FAILED"));
+                if (!existingOk) ok = false;
+                RemoveTab(tab);
+                tab = null;
+                Flatten.TestOverride = true;
+
+                // (22) 저장이 도는 사이에 — 쪽을 그림으로 바꾸는 중에도, 만든 데이터를 파일에 쓰는 중에도 — 저장을 한 번 더 시키거나 고른 쪽 내보내기·합치기를 시키면 받지 않는다
+                //      (겹치면 내보낼 데이터와 저장할 데이터가 서로 바뀌어 쓰일 수 있다). 도는 저장은 그대로 끝나고, 그 뒤의 저장은 평소대로 된다
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_busy.pdf"));
+                string busyExport = Path.Combine(dir, "sig_busy_export.pdf");
+                string pages22 = await tab.EvalTestAsync("chrome.webview.postMessage('testresult|' + window.PDFViewerApplication.pagesCount);");
+                tab.SelftestSaveAsPath = busyExport;
+                await tab.EvalTestAsync(FlattenSeedJs);
+                await tab.EvalTestAsync(SigBusyJs);
+                Task<string> busySaved = ExpectSaved(tab);
+                tab.RequestSave();
+                string busyTo = await WithTimeout(busySaved, 60000);
+                await Task.Delay(3000);       // (받아들인 저장이나 내보내기가 있었다면 이 사이에 파일에 쓰인다)
+                string busy1 = await tab.EvalTestAsync(SigBusyStateJs);
+                string facts22 = SigFileFacts(tab.DocPath);
+                bool dirty22 = tab.Dirty;
+                Task<string> busyAgain = ExpectSaved(tab);
+                tab.RequestSave();
+                string busyTo2 = await WithTimeout(busyAgain, 60000);
+                await Task.Delay(1500);
+                string busy2 = await tab.EvalTestAsync(SigBusyStateJs);
+                bool exported22 = File.Exists(busyExport);
+                await SigReload(tab);
+                string probe22 = await tab.EvalTestAsync(FlattenProbeJs);
+                string pages22b = await tab.EvalTestAsync("chrome.webview.postMessage('testresult|' + window.PDFViewerApplication.pagesCount);");
+                bool busyOk = string.Equals(busyTo, tab.DocPath, StringComparison.OrdinalIgnoreCase) && string.Equals(busyTo2, tab.DocPath, StringComparison.OrdinalIgnoreCase) &&
+                              SigIs(busy1, "posts", "1") && SigIs(busy1, "during", "returned") && SigIs(busy1, "writing", "returned") && SigIs(busy1, "inProgress", "false") &&
+                              SigIs(busy1, "waiting", "false/false/") && SigIs(busy1, "picked", "false/false/") && SigIs(busy1, "pages", pages22) &&
+                              SigIs(busy2, "posts", "2") && !dirty22 && !exported22 && SigIs(facts22, "raster", "1") && SigIs(facts22, "sigMarks", "0") && SigIs(facts22, "paths", "0") &&
+                              FlattenBaked(probe22) && pages22b == pages22;
+                SelftestLog("TOOL second save, page export and merge while a save is running → saved to the document=" + string.Equals(busyTo, tab.DocPath, StringComparison.OrdinalIgnoreCase) +
+                            " " + busy1 + " host dirty=" + dirty22 + " file " + facts22 + " → saved again " + busy2 + " exported file=" + exported22 +
+                            " → reopened pages=" + pages22b + "/" + pages22 + " " + probe22 + (busyOk ? "" : "  FAILED"));
+                if (!busyOk) ok = false;
+                tab.SelftestSaveAsPath = null;
+                RemoveTab(tab);
+                tab = null;
+
+                // (23) "저장하고 닫기"와 내보내기. 고른 쪽을 다른 파일로 내보낸 것은 이 문서의 저장이 아니다:
+                //      (가) 닫기를 기다리는 중에 내보내기가 끝나도 탭을 닫지 않고, 기다리던 "저장하고 닫기"도 그대로 둔다.
+                //      (나) 프로그램이 시킨 저장을 받지 않게 되면(입력 상자를 적용하느라 기다리는 사이에 내보내기가 시작됐다) 호스트에 알려 "저장하고 닫기"를 푼다.
+                //      어느 쪽이든 어긋나면 내보내기가 끝날 때 탭이 닫혀, 저장하지 않은 서명을 묻지도 않고 잃는다
+                tab = await FlattenTestTab(source, Path.Combine(dir, "sig_close_busy.pdf"));
+                // (서명만 넣는다: 값으로 바로 넣은 그림은 쪽을 한 번 뽑고 나면 작업자에게 넘어가 버려, 그 뒤의 내보내기·저장에 다시 쓸 수 없다)
+                await tab.EvalTestAsync(SigSeedBlackJs);
+                string closeExportA = Path.Combine(dir, "sig_close_busy_export_a.pdf"), closeExportB = Path.Combine(dir, "sig_close_busy_export_b.pdf");
+                tab.SelftestSaveAsPath = closeExportA;
+                Task<string> exportedA = ExpectSaved(tab);
+                tab.CloseAfterSave = true;
+                await tab.Core.ExecuteScriptAsync(SigExportOneJs);
+                string toA = await WithTimeout(exportedA, 60000);
+                await Task.Delay(800);       // (탭을 닫는 일은 파일을 쓴 뒤에 따로 불린다: 그것이 지나갈 때까지)
+                bool openA = docs.Contains(tab), pendingA = tab.CloseAfterSave, dirtyA = tab.Dirty;
+                tab.CloseAfterSave = false;
+                bool closeOk = openA && pendingA && dirtyA && string.Equals(toA, closeExportA, StringComparison.OrdinalIgnoreCase) && File.Exists(closeExportA);
+                string closeLog = "export while waiting to close → tab open=" + openA + " still waiting=" + pendingA + " dirty=" + dirtyA + " exported=" + File.Exists(closeExportA);
+                if (openA)
+                {
+                    tab.SelftestSaveAsPath = closeExportB;
+                    await tab.EvalTestAsync(SigCloseBusyJs);
+                    var refused = new TaskCompletionSource<string>();
+                    tab.SaveFailedTcs = refused;
+                    Task<string> exportedB = ExpectSaved(tab);
+                    tab.CloseAfterSave = true;
+                    tab.RequestSave();
+                    string toB = await WithTimeout(exportedB, 60000);
+                    await Task.Delay(800);
+                    bool toldB = refused.Task.IsCompleted, openB = docs.Contains(tab), pendingB = tab.CloseAfterSave, dirtyB = tab.Dirty;
+                    tab.SaveFailedTcs = null;
+                    tab.CloseAfterSave = false;
+                    closeLog += " → asked to save and close while an export starts → told=" + toldB + " tab open=" + openB + " still waiting=" + pendingB + " dirty=" + dirtyB +
+                                " exported=" + File.Exists(closeExportB);
+                    if (!(toldB && openB && !pendingB && dirtyB && string.Equals(toB, closeExportB, StringComparison.OrdinalIgnoreCase) && File.Exists(closeExportB))) closeOk = false;
+                    if (openB)
+                    {
+                        string state23 = await tab.EvalTestAsync(SigCloseStateJs);
+                        string factsBefore23 = SigFileFacts(tab.DocPath);
+                        string info23 = await SigSave(tab);
+                        string factsAfter23 = SigFileFacts(tab.DocPath);
+                        bool openC = docs.Contains(tab);
+                        closeLog += " " + state23 + " document file " + factsBefore23 + " → saved " + info23 + " file " + factsAfter23 + " tab open=" + openC;
+                        if (!(SigIs(state23, "held", "1") && SigIs(state23, "posts", "1") && SigIs(factsBefore23, "raster", "0") && SigIs(factsBefore23, "vector", "0") &&
+                              SigIs(info23, "sigRaster", "1") && SigIs(info23, "dirty", "false") && SigIs(factsAfter23, "raster", "1") && SigIs(factsAfter23, "paths", "0") && openC)) closeOk = false;
+                    }
+                }
+                SelftestLog("TOOL save-and-close and a page export → " + closeLog + (closeOk ? "" : "  FAILED"));
+                if (!closeOk) ok = false;
+                tab.SelftestSaveAsPath = null;
+                if (docs.Contains(tab)) RemoveTab(tab);
+                tab = null;
+
+                // 서명 표시도, 선 그림으로 박은 자리도 없는 파일에서 서명의 선 그림이 나오면 안 된다 (표시 없이 숨어 들어간 선 그림을 잡는다)
+                if (sigUnmarkedPaths > 0)
+                {
+                    SelftestLog("TOOL signed page as image: a signature drawing without any mark in " + sigUnmarkedPaths + " file(s)  FAILED");
+                    ok = false;
+                }
+                SelftestLog("TOOL signed page as image " + (ok ? "OK" : "FAILED"));
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                SelftestLog("TOOL signed page as image FAILED " + ex.Message);
+                return false;
+            }
+            finally
+            {
+                Flatten.TestOverride = true;
+                try { if (tab != null && docs.Contains(tab)) RemoveTab(tab); } catch { }
+            }
+        }
+
         async Task<bool> SelftestSignatureTool(string source, string dir)
         {
             Flatten.TestOverride = true;
@@ -3259,7 +4432,11 @@ namespace PdfViewerApp
                 int.TryParse(ProbeField(before, "dark"), out dark0);
                 int.TryParse(ProbeField(after, "dark"), out dark1);
                 bool baked = dark1 > dark0 + 40 && ProbeField(after, "annots").IndexOf("Stamp", StringComparison.Ordinal) < 0;
-                SelftestLog("TOOL signature tool → rect=" + rect + " → before " + before + " → saved " + after + (baked ? "" : "  NOT BAKED"));
+                // 서명한 쪽은 쪽 전체가 그림이 되고, 서명의 선 그림은 파일에 없다
+                string sigFacts = SigFileFacts(tab.DocPath);
+                bool sigSafe = SigIs(sigFacts, "raster", "1") && SigIs(sigFacts, "sigMarks", "0") && SigIs(sigFacts, "vector", "0");
+                SelftestLog("TOOL signature tool → rect=" + rect + " → before " + before + " → saved " + after + (baked ? "" : "  NOT BAKED") + " → file " + sigFacts + (sigSafe ? "" : "  NOT PROTECTED"));
+                if (!sigSafe) baked = false;
                 // (4) Esc: 자리를 정하는 중에 누르면 그 서명은 들어가지 않는다 (따라다니던 것도 사라진다)
                 string opened1 = await tab.EvalTestAsync(SignatureOpenJs(false));
                 string again = opened1.StartsWith("error", StringComparison.Ordinal) ? opened1 : await tab.EvalTestAsync(SignatureConfirmJs());
@@ -3344,8 +4521,12 @@ namespace PdfViewerApp
                     int.TryParse(ProbeField(a0, "dark"), out da0); int.TryParse(ProbeField(a1, "dark"), out da1);
                     int.TryParse(ProbeField(b0, "dark"), out db0); int.TryParse(ProbeField(b1, "dark"), out db1);
                     bakedTwo = da1 > da0 + 40 && db1 > db0 + 40 && ProbeField(a1, "annots").IndexOf("Stamp", StringComparison.Ordinal) < 0;
+                    // 서명한 두 쪽(앞에서 저장한 1쪽, 지금 저장한 2쪽)이 그림이고, 서명의 선 그림은 파일에 없다
+                    string twoFacts = SigFileFacts(tab.DocPath);
+                    bool twoSafe = SigIs(twoFacts, "raster", "2") && SigIs(twoFacts, "sigMarks", "0") && SigIs(twoFacts, "vector", "0");
                     SelftestLog("TOOL signature on the rotated page saved → " + rectA + " dark " + da0 + "→" + da1 + ", " + rectB + " dark " + db0 + "→" + db1 +
-                                ", annots=" + ProbeField(a1, "annots") + (bakedTwo ? "" : "  NOT BAKED"));
+                                ", annots=" + ProbeField(a1, "annots") + (bakedTwo ? "" : "  NOT BAKED") + " → file " + twoFacts + (twoSafe ? "" : "  NOT PROTECTED"));
+                    if (!twoSafe) bakedTwo = false;
                 }
                 else SelftestLog("TOOL signature on the rotated page saved → FAILED (no rect: '" + rectA + "' '" + rectB + "')");
                 // (10) 브라우저에 실제 입력으로 들어가는 마우스·글쇠로 한 번 더: 목록의 서명을 눌러 고르고, 쪽으로 옮겨, 눌러 놓고, 끌어 옮기고, Esc 로 그만둔다
@@ -3401,7 +4582,68 @@ namespace PdfViewerApp
                                 " → dragged " + r5 + " → picked again " + r6 + " → Esc " + r7 + (realOk ? "" : "  FAILED"));
                 }
                 else SelftestLog("TOOL signature with real input → FAILED (" + spots + ")");
-                return baked && uiOk && hoverOk && placeOk && escOk && rotOk && afterOk && savedOk && crossOk && undoOk && bakedTwo && realOk;
+                // (11) 저장한 뒤(문서를 다시 열지 않은 상태)에 그 서명을 건드릴 때 — PDF.js 는 이미 넣은 서명을 옮기거나 지운 것을 알리지 않는다:
+                //      화면 배율만 바꾸거나 눌러서 고르기만 하면 "수정됨"이 아니고, 끌어 옮기면·화살표 글쇠로 옮기면·지우면 "수정됨"이 된다. 저장하면 내려간다
+                bool afterSaveOk = false;
+                if (realOk)
+                {
+                    await SaveOnly(tab);
+                    bool s0 = tab.Dirty;
+                    string zoomed = await tab.EvalTestAsync(SignatureZoomJs());
+                    bool s1 = tab.Dirty;
+                    string at = await tab.EvalTestAsync(SignatureWhereJs());
+                    int sx, sy;
+                    if (int.TryParse(ProbeField(at, "x"), out sx) && int.TryParse(ProbeField(at, "y"), out sy))
+                    {
+                        await CdpClick(tab, sx, sy);                                   // 눌러서 고르기만 한다
+                        await Task.Delay(500);
+                        bool s2 = tab.Dirty;
+                        await CdpMouse(tab, "mousePressed", sx, sy, true);             // 끌어서 옮긴다
+                        await CdpMouse(tab, "mouseMoved", sx + 12, sy + 8, true);
+                        await CdpMouse(tab, "mouseMoved", sx + 30, sy + 20, true);
+                        await CdpMouse(tab, "mouseReleased", sx + 30, sy + 20, true);
+                        await Task.Delay(600);
+                        bool s3 = tab.Dirty;
+                        string at3 = await tab.EvalTestAsync(SignatureWhereJs());
+                        await SaveOnly(tab);
+                        bool s4 = tab.Dirty;
+                        string facts4 = SigFileFacts(tab.DocPath);
+                        string at4 = await tab.EvalTestAsync(SignatureWhereJs());
+                        int kx, ky;
+                        int.TryParse(ProbeField(at4, "x"), out kx);
+                        int.TryParse(ProbeField(at4, "y"), out ky);
+                        await CdpClick(tab, kx, ky);                                   // 다시 고르고 화살표 글쇠로 옮긴다
+                        await Task.Delay(300);
+                        bool s5 = tab.Dirty;
+                        await CdpKey(tab, "ArrowRight", "ArrowRight", 39, 0);
+                        await CdpKey(tab, "ArrowRight", "ArrowRight", 39, 0);
+                        await Task.Delay(600);
+                        bool s6 = tab.Dirty;
+                        await SaveOnly(tab);
+                        bool s7 = tab.Dirty;
+                        await CdpClick(tab, kx, ky);                                   // 다시 고르고 지운다
+                        await Task.Delay(300);
+                        await CdpKey(tab, "Delete", "Delete", 46, 0);
+                        await Task.Delay(600);
+                        bool s8 = tab.Dirty;
+                        string gone = await tab.EvalTestAsync(SignatureModsJs());
+                        await SaveOnly(tab);
+                        bool s9 = tab.Dirty;
+                        string facts9 = SigFileFacts(tab.DocPath);
+                        double boxMoved, linesMoved;
+                        double.TryParse(ProbeField(zoomed, "box"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out boxMoved);
+                        double.TryParse(ProbeField(zoomed, "lines"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out linesMoved);
+                        afterSaveOk = !s0 && ProbeField(zoomed, "dirty") == "false/false/false" && linesMoved < 0.05 && !s1 && !s2 && s3 && !s4 && !s5 && s6 && !s7 && s8 && !s9 &&
+                                      ProbeField(at3, "pdf").Length > 0 && ProbeField(at3, "pdf") != ProbeField(at, "pdf") && SigIs(facts4, "raster", "3") && SigIs(facts4, "sigMarks", "0") &&
+                                      ProbeField(gone, "entries") == "0" && SigIs(facts9, "raster", "2") && SigIs(facts9, "sigMarks", "0");
+                        SelftestLog("TOOL saved signature touched afterwards → saved dirty=" + s0 + " → zoomed " + zoomed + " dirty=" + s1 + " → " + at + " picked dirty=" + s2 +
+                                    " → dragged " + at3 + " dirty=" + s3 + " → saved dirty=" + s4 + " file " + facts4 + " → picked dirty=" + s5 + " → arrow keys dirty=" + s6 +
+                                    " → saved dirty=" + s7 + " → deleted dirty=" + s8 + " " + gone + " → saved dirty=" + s9 + " file " + facts9 + (afterSaveOk ? "" : "  FAILED"));
+                    }
+                    else SelftestLog("TOOL saved signature touched afterwards → FAILED (" + zoomed + " → " + at + ")");
+                }
+                else SelftestLog("TOOL saved signature touched afterwards → FAILED (the step before it failed)");
+                return baked && uiOk && hoverOk && placeOk && escOk && rotOk && afterOk && savedOk && crossOk && undoOk && bakedTwo && realOk && afterSaveOk;
             }
             catch (Exception ex)
             {
@@ -4164,8 +5406,10 @@ namespace PdfViewerApp
         public TaskCompletionSource<string> TestResultTcs;
         public TaskCompletionSource<string> FlattenTcs;
         public string FlattenNoteShown;   // "박아 넣지 못한 것이 있다"는 창을 이미 보여 준 문서·사유 (같은 것을 저장할 때마다 띄우지 않게)
+        public string FlattenLeakShown;   // 마지막 저장에서 "서명을 떼어 낼 수 없게 만들지 못했다"고 알린 내용 (없었으면 빈 글; 자체 시험이 읽는다)
         public TaskCompletionSource<string> SavedTcs;   // 자체 시험: 다음 저장이 끝나면 저장된 경로로 끝난다
         public TaskCompletionSource<string> SaveFailedTcs;   // 자체 시험: 뷰어가 저장 실패를 알려 오면 끝난다
+        public string SelftestSaveAsPath;   // 자체 시험: 다음 "다른 이름으로 저장"·내보내기를 창 없이 이 경로에 쓴다
 
         public DocTab(MainForm form)
         {
@@ -4316,7 +5560,9 @@ namespace PdfViewerApp
             var tcs = new TaskCompletionSource<string>();
             FlattenTcs = tcs;
             PostCommand("flatten|" + Flatten.SubtypesJson(kind));
-            string reply = await MainForm.WithTimeout(tcs.Task, 180000);
+            // 뷰어는 서명한 쪽을 그림으로 바꾸는 데 한 번의 저장에서 길어야 4분을 쓴다(inject.js 의 SIG_TOTAL_LIMIT). 그보다 먼저 포기하면
+            // "실패"라고 알린 뒤에 뷰어가 파일을 덮어쓰게 되므로, 그보다 넉넉히 기다린다
+            string reply = await MainForm.WithTimeout(tcs.Task, 600000);
             return FlattenOutcome.Parse(reply);
         }
 
@@ -4479,11 +5725,14 @@ namespace PdfViewerApp
                 byte[] data = ReadBody(e, out readErr);
                 bool saveAs = uri.Query.IndexOf("saveas=1", StringComparison.Ordinal) >= 0;
                 bool needBackup = uri.Query.IndexOf("needbackup=1", StringComparison.Ordinal) >= 0;
+                // pk: 이 저장에서 서명·그림을 박아 넣은 결과 / retry: 같은 문서를 다시 저장하면 박아 넣기를 다시 해 볼 수 있다(저장 뒤에 다시 불러오지 않는다)
+                string bakeInfo = Util.QueryValue(uri.Query, "pk");
+                bool canRetry = uri.Query.IndexOf("retry=1", StringComparison.Ordinal) >= 0;
                 string suggested = Uri.UnescapeDataString(path.Substring("/save/".Length));
                 Form.BeginInvoke((Action)delegate
                 {
                     string resultJson;
-                    try { resultJson = HandleSave(data, readErr, saveAs, suggested, needBackup); }
+                    try { resultJson = HandleSave(data, readErr, saveAs, suggested, needBackup, bakeInfo, canRetry); }
                     catch (Exception ex) { Program.Log("save error: " + ex); resultJson = Util.JsonResult(false, null, ex.Message, false); }
                     RespondJson(e, env, resultJson);
                     deferral.Complete();
@@ -4584,7 +5833,8 @@ namespace PdfViewerApp
         }
 
         // needBackup: 덮어쓰기 전의 파일을 백업하지 못하면 저장하지 않는다 (되돌릴 수 없는 "박아 넣기" 도구가 쓴다)
-        string HandleSave(byte[] data, string readErr, bool saveAs, string suggestedName, bool needBackup)
+        // bakeInfo: 이 저장에서 서명·그림을 박아 넣은 결과 ("done=2;skipped=0;...;sigVector=0;..."; 없으면 null) / canRetry: 다시 저장하면 다시 해 볼 수 있는지
+        string HandleSave(byte[] data, string readErr, bool saveAs, string suggestedName, bool needBackup, string bakeInfo, bool canRetry)
         {
             if (data == null || data.Length == 0)
             {
@@ -4602,7 +5852,13 @@ namespace PdfViewerApp
             if (isExport) { suggestedName = suggestedName.Substring("export:".Length); saveAs = true; }
 
             string target = DocPath;
-            if (saveAs || string.IsNullOrEmpty(target))
+            if (Form.SelftestDir != null && SelftestSaveAsPath != null && saveAs)
+            {
+                // 자체 시험: 창을 띄우지 않고 정해 둔 곳에 쓴다
+                target = SelftestSaveAsPath;
+                SelftestSaveAsPath = null;
+            }
+            else if (saveAs || string.IsNullOrEmpty(target))
             {
                 using (var dlg = new SaveFileDialog())
                 {
@@ -4644,11 +5900,28 @@ namespace PdfViewerApp
             }
             Util.AddToRecent(target);
             Form.UpdateTitle();
-            if (CloseAfterSave)
+            // 박아 넣지 못해 주석으로 남은 것이 있거나 서명을 떼어 낼 수 없게 만들지 못했으면 창으로 알린다.
+            // (뷰어가 저장이 끝난 뒤에 알리게 두면, 저장하고 닫는 경우에는 그 전에 탭이 닫혀 알림이 사라진다 → 저장을 받은 여기서 알린다)
+            // 저장하고 닫는 중이면 알린 뒤에 닫는다. 다만 서명을 보호하지 못했고 다시 저장해 볼 수 있으면 닫지 않는다.
+            FlattenOutcome note = string.IsNullOrEmpty(bakeInfo) ? null : FlattenOutcome.Parse(bakeInfo);
+            bool noteWhy = note != null && note.ReasonLines().Length > 0;
+            bool noteLeak = note != null && note.ProtectLines().Length > 0;
+            // (고른 쪽을 다른 파일로 내보낸 것은 이 문서의 저장이 아니다: 탭을 닫지 않고, 기다리던 "저장하고 닫기"도 그대로 둔다.
+            //  여기서 닫으면 저장하지 않은 변경을 묻지도 않고 잃는다)
+            bool closing = CloseAfterSave && !isExport;
+            bool keepOpen = closing && noteLeak && canRetry;
+            if (!isExport) CloseAfterSave = false;
+            if (keepOpen) Form.CancelClosing();
+            else if (closing) ForceClose = true;
+            if (!noteWhy && !noteLeak) FlattenNoteShown = null;   // 문제없이 저장됐다 → 다음에 같은 문제가 생기면 다시 창으로 알린다
+            if (!noteLeak) FlattenLeakShown = "";
+            if (noteWhy || noteLeak || (closing && !keepOpen))
             {
-                CloseAfterSave = false;
-                ForceClose = true;
-                Form.BeginInvoke((Action)delegate { Form.RemoveTab(this); });
+                Form.BeginInvoke((Action)delegate
+                {
+                    if (noteWhy || noteLeak) Form.OnFlattenNote(this, note, canRetry, keepOpen);
+                    if (closing && !keepOpen) Form.RemoveTab(this);
+                });
             }
             if (Form.SelftestDir != null && !Passive) selftestSavedPath = target;
             var saved = SavedTcs;
@@ -4722,9 +5995,6 @@ namespace PdfViewerApp
                         if (t != null) { FlattenTcs = null; t.TrySetResult(arg); }
                         break;
                     }
-                case "flatnote":
-                    Form.OnFlattenNote(this, arg);
-                    break;
                 case "hello":
                     // 뷰어 스크립트가 시작하면서 설정을 묻는다 (문서가 다 열리기를 기다리지 않게)
                     SendFlattenSetting();
@@ -5037,6 +6307,9 @@ namespace PdfViewerApp
     {
         public int Done, Skipped, Blocked, Failed;
         public int NoAppearance, Special, Comment, Overlap, Content;   // 박지 않고 둔 이유별 수 (합이 Skipped)
+        // 서명 도구로 넣은 서명: 박은 수, 쪽 전체를 그림으로 바꾼 쪽 수, 그림으로 바꾸지 못해 선 그림으로 박힌 쪽 수,
+        // 파일에 먼저 들어가 있던 서명의 선 그림을 지운 수와 지우지 못한 수
+        public int SigDone, SigRaster, SigVector, Wiped, WipeFailed;
         public string Error;
 
         public static FlattenOutcome Parse(string s)
@@ -5058,6 +6331,11 @@ namespace PdfViewerApp
                 else if (k == "comment") r.Comment = n;
                 else if (k == "overlap") r.Overlap = n;
                 else if (k == "content") r.Content = n;
+                else if (k == "sigDone") r.SigDone = n;
+                else if (k == "sigRaster") r.SigRaster = n;
+                else if (k == "sigVector") r.SigVector = n;
+                else if (k == "wiped") r.Wiped = n;
+                else if (k == "wipeFailed") r.WipeFailed = n;
                 else if (k == "error") r.Error = v;
             }
             return r;
@@ -5066,7 +6344,17 @@ namespace PdfViewerApp
         public string Summary()
         {
             return "done=" + Done + " skipped=" + Skipped + " blocked=" + Blocked + " failed=" + Failed +
-                   " (noAppearance=" + NoAppearance + " special=" + Special + " comment=" + Comment + " overlap=" + Overlap + " content=" + Content + ") error=" + Error;
+                   " (noAppearance=" + NoAppearance + " special=" + Special + " comment=" + Comment + " overlap=" + Overlap + " content=" + Content + ")" +
+                   " sig(done=" + SigDone + " raster=" + SigRaster + " vector=" + SigVector + " wiped=" + Wiped + " wipeFailed=" + WipeFailed + ") error=" + Error;
+        }
+
+        // 서명을 떼어 낼 수 없게 만들지 못한 것들을 한 줄씩 (서명한 쪽은 쪽 전체를 그림으로 바꿔 저장하는 것이 보통이다)
+        public string ProtectLines()
+        {
+            var sb = new StringBuilder();
+            if (SigVector > 0) sb.Append("\n· 서명한 쪽 " + SigVector + "쪽을 그림으로 바꾸지 못해, 서명이 선 그림 그대로 들어갔습니다.");
+            if (WipeFailed > 0) sb.Append("\n· 파일에 먼저 들어가 있던 서명의 선 그림 " + WipeFailed + "개를 지우지 못했습니다.");
+            return sb.ToString();
         }
 
         // 박지 않고 주석으로 둔 것들을 이유별로 한 줄씩
@@ -6154,6 +7442,19 @@ namespace PdfViewerApp
                 case ".pdf": return "application/pdf";
                 default: return "application/octet-stream";
             }
+        }
+
+        // 주소의 물음표 뒤("?a=1&b=...")에서 이름이 name 인 값을 꺼낸다 (없으면 null)
+        public static string QueryValue(string query, string name)
+        {
+            if (string.IsNullOrEmpty(query)) return null;
+            foreach (string part in query.TrimStart('?').Split('&'))
+            {
+                int i = part.IndexOf('=');
+                if (i <= 0 || part.Substring(0, i) != name) continue;
+                try { return Uri.UnescapeDataString(part.Substring(i + 1)); } catch { return null; }
+            }
+            return null;
         }
 
         public static string JsonResult(bool ok, string path, string error, bool cancelled)
